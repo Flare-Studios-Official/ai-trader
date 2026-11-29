@@ -233,6 +233,25 @@ export const TradingViewChart: React.FC<TradingViewChartProps> = ({
     }
   }, [candles, symbol, timeframe]);
 
+  // 1-second real-time live price candle tick updater
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (!series || !livePrice || livePrice <= 0 || candles.length === 0) return;
+    const last = candles[candles.length - 1];
+    if (!last || !Number.isFinite(last.time)) return;
+    try {
+      series.update({
+        time: last.time as UTCTimestamp,
+        open: last.open,
+        high: Math.max(last.high, livePrice),
+        low: Math.min(last.low, livePrice),
+        close: livePrice,
+      });
+    } catch {
+      // ignore
+    }
+  }, [livePrice]);
+
   const activeBar = hoveredBar || (candles.length > 0 ? candles[candles.length - 1] : null);
   const displayPrice = livePrice || activeBar?.close || 0;
   const isPos = change >= 0;
