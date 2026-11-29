@@ -103,37 +103,83 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   const pnl = Number(tr.realized_pnl || 0);
                   const isPos = pnl >= 0;
                   const isCrypto = tr.currency === 'USD';
+                  const charges = Number(tr.entry_charges || 0) + Number(tr.exit_charges || 0);
+                  const grossPnl = pnl + charges;
+                  const isGrossPos = grossPnl >= 0;
                   const durSec =
                     tr.closed_at && tr.opened_at
                       ? Math.floor((Date.parse(tr.closed_at) - Date.parse(tr.opened_at)) / 1000)
                       : null;
 
+                  const priceDiff = (tr.exit_price || 0) - tr.entry_price;
+                  const isPriceUp = priceDiff >= 0;
+
                   return (
-                    <div key={tr.position_id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                      <div className="space-y-1">
+                    <div key={tr.position_id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60 transition-colors">
+                      <div className="space-y-1.5 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-sm font-bold text-slate-900">{tr.symbol}</span>
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                            tr.side.includes('BUY') || tr.side === 'BUY_CE'
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-red-50 text-red-700'
+                          }`}>
                             {tr.side}
                           </span>
-                          <span className="text-[11px] text-slate-500">
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                            {isCrypto
+                              ? `${Number(tr.quantity).toFixed(4)} BTC`
+                              : `${tr.quantity} Qty (${tr.lots || Math.round(Number(tr.quantity) / (tr.lot_size || 1))} Lot${(tr.lots || 1) > 1 ? 's' : ''})`}
+                          </span>
+                          {tr.strike_price && tr.strike_price > 0 && (
+                            <span className="text-[10px] font-semibold text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
+                              Strike {tr.strike_price} {tr.option_type}
+                            </span>
+                          )}
+                          <span className="text-[11px] text-slate-400">
                             {formatIstDateTime(tr.opened_at)} → {formatIstDateTime(tr.closed_at)} ({formatDuration(durSec)})
                           </span>
                         </div>
-                        <div className="text-xs text-slate-600 tabular-nums">
-                          Entry {isCrypto ? formatUsd(tr.entry_price) : `₹${formatNumber(tr.entry_price)}`} → Exit{' '}
-                          {isCrypto ? formatUsd(tr.exit_price || 0) : `₹${formatNumber(tr.exit_price || 0)}`} • Charges{' '}
-                          {formatInr(Number(tr.entry_charges || 0) + Number(tr.exit_charges || 0))}
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
+                          <span>
+                            Entry {isCrypto ? formatUsd(tr.entry_price) : `₹${formatNumber(tr.entry_price)}`} → Exit{' '}
+                            {isCrypto ? formatUsd(tr.exit_price || 0) : `₹${formatNumber(tr.exit_price || 0)}`}
+                            <span className={`ml-1 font-semibold text-[11px] ${isPriceUp ? 'text-emerald-600' : 'text-red-500'}`}>
+                              ({isPriceUp ? '+' : ''}{isCrypto ? formatUsd(priceDiff) : formatNumber(priceDiff)})
+                            </span>
+                          </span>
+                          {tr.invested_amount && Number(tr.invested_amount) > 0 && (
+                            <span className="text-slate-400">
+                              • Invested: <strong className="text-slate-700 font-medium">{formatInr(Number(tr.invested_amount))}</strong>
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[11px] text-slate-500">Reason: {tr.exit_reason || 'Completed'}</div>
+
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] tabular-nums">
+                          <span className="text-slate-500">
+                            Gross: <strong className={isGrossPos ? 'text-emerald-600' : 'text-red-600'}>
+                              {formatInr(grossPnl, true)}
+                            </strong>
+                          </span>
+                          <span className="text-slate-400">•</span>
+                          <span className="text-slate-500">
+                            Charges: <strong className="text-slate-700 font-medium">{formatInr(charges)}</strong>
+                          </span>
+                          <span className="text-slate-400">•</span>
+                          <span className="text-slate-500">
+                            Reason: <strong className="text-slate-700 font-medium">{tr.exit_reason || 'Completed'}</strong>
+                          </span>
+                        </div>
                       </div>
 
-                      <div className="text-right tabular-nums shrink-0">
-                        <div className={`text-sm font-bold ${isPos ? 'text-[#0B9D58]' : 'text-[#E53935]'}`}>
+                      <div className="text-right tabular-nums shrink-0 pt-1 sm:pt-0 border-t sm:border-t-0 border-slate-100">
+                        <div className="text-[10px] text-slate-400 font-medium uppercase tracking-wider">Net Realized P&amp;L</div>
+                        <div className={`text-base font-extrabold ${isPos ? 'text-[#0B9D58]' : 'text-[#E53935]'}`}>
                           {formatInr(pnl, true)}
                         </div>
                         {isCrypto && portfolio.usd_inr_rate > 0 && (
-                          <div className={`text-xs font-semibold ${isPos ? 'text-[#0B9D58]' : 'text-[#E53935]'}`}>
+                          <div className={`text-xs font-bold ${isPos ? 'text-[#0B9D58]' : 'text-[#E53935]'}`}>
                             {formatUsd(pnl / portfolio.usd_inr_rate, true)}
                           </div>
                         )}
