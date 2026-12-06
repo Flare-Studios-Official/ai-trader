@@ -184,7 +184,7 @@ async function ensureFreshQuotes(
 
   const btcRow = cacheMap.get("BITCOIN");
   const btcAgeMs = btcRow?.updated_at ? nowMs - Date.parse(btcRow.updated_at) : 999_999;
-  if (btcAgeMs > 1500 || Number(btcRow?.ltp || 0) <= 0) {
+  if (btcAgeMs > 700 || Number(btcRow?.ltp || 0) <= 0) {
     const btcQ = await fetchBitcoinQuote();
     if (btcQ.ok) {
       const nextBtc = {
@@ -393,6 +393,92 @@ Deno.serve(async (req: Request) => {
         watchSym ? [watchSym, selInst] : [selInst]
       );
 
+      const btcQuote = quotes.find((q: any) => q.symbol === "BITCOIN");
+      const remainingOpen: any[] = [];
+      let didCloseAny = false;
+      for (const pos of openPositions) {
+        const isCrypto = pos.asset_type === "CRYPTO_SPOT" || isCryptoInstrument(pos.symbol);
+        let liveLtp: number | null = null;
+        if (isCrypto) {
+          if (btcQuote && Number(btcQuote.ltp) > 0) liveLtp = Number(btcQuote.ltp);
+        } else {
+          const q = quotes.find(
+            (item: any) => item.exchange === pos.exchange && String(item.token) === String(pos.instrument_token)
+          );
+          if (q && Number(q.ltp) > 0) liveLtp = Number(q.ltp);
+        }
+
+        if (liveLtp && liveLtp > 0) {
+          const isLong = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
+          const qty = Number(pos.quantity);
+          const entryPx = Number(pos.entry_price);
+          const mult = isCrypto ? usdInrRate : 1;
+          const unrealInr = Math.round((isLong ? liveLtp - entryPx : entryPx - liveLtp) * qty * mult * 100) / 100;
+
+          let closeReason: string | null = null;
+          if (account.trading_mode === "REALTIME_PAPER") {
+            if (!isCrypto && indianSession.shouldSquareOffIntraday) {
+              closeReason = "Market Close Intraday Square-Off (15:25 IST)";
+            } else if (isLong && liveLtp <= Number(pos.stop_loss)) {
+              closeReason = `Stop-Loss Triggered @ ${liveLtp}`;
+            } else if (!isLong && liveLtp >= Number(pos.stop_loss)) {
+              closeReason = `Stop-Loss Triggered @ ${liveLtp}`;
+            } else if (isLong && liveLtp >= Number(pos.take_profit)) {
+              closeReason = `Target Profit Hit @ ${liveLtp}`;
+            } else if (!isLong && liveLtp <= Number(pos.take_profit)) {
+              closeReason = `Target Profit Hit @ ${liveLtp}`;
+            }
+          }
+
+          if (closeReason) {
+            await closePaperPosition(supabase, account, pos, liveLtp, closeReason, usdInrRate);
+            didCloseAny = true;
+            continue;
+          }
+
+          pos.current_price = liveLtp;
+          pos.unrealized_pnl = unrealInr;
+        }
+        remainingOpen.push(pos);
+      }
+
+      if (didCloseAny) {
+        const { data: refreshedAcc } = await supabase.from("paper_account").select("*").eq("id", "default").single();
+        if (refreshedAcc) account = refreshedAcc;
+      }
+
+      const activeOpenPositions = remainingOpen;
+
+      if (
+        account.auto_trade_active &&
+        account.trading_mode === "REALTIME_PAPER" &&
+        !account.kill_switch_active &&
+        (isCryptoInstrument(selInst) || indianSession.isOpen)
+      ) {
+        const lastRunMs = account.last_worker_run_at ? Date.parse(account.last_worker_run_at) : 0;
+        const lockMs = account.worker_lock_until ? Date.parse(account.worker_lock_until) : 0;
+        const hasOpenForSelected = activeOpenPositions.some((p: any) => p.underlying === selInst);
+        const canEnterNext =
+          !hasOpenForSelected &&
+          activeOpenPositions.length < Number(account.max_open_positions || 2) &&
+          Number(account.today_trades_count || 0) < Number(account.max_trades_per_day || 5000);
+        if (canEnterNext && Date.now() > lockMs && Date.now() - lastRunMs > 2500) {
+          const engineUrl = `${Deno.env.get("SUPABASE_URL")}/functions/v1/trading-engine?fast=true`;
+          const svcKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+          const bgPromise = fetch(engineUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${svcKey}`,
+            },
+            body: "{}",
+          }).catch(() => {});
+          if (typeof (globalThis as any).EdgeRuntime?.waitUntil === "function") {
+            (globalThis as any).EdgeRuntime.waitUntil(bgPromise);
+          }
+        }
+      }
+
       const { data: closedPosRaw } = await supabase
         .from("positions")
         .select("*")
@@ -423,7 +509,7 @@ Deno.serve(async (req: Request) => {
       const kvMap = new Map<string, any>();
       for (const r of kvRows || []) kvMap.set(r.key, r.value);
 
-      const openUnrealizedInr = openPositions.reduce((s: number, p: any) => s + Number(p.unrealized_pnl || 0), 0);
+      const openUnrealizedInr = activeOpenPositions.reduce((s: number, p: any) => s + Number(p.unrealized_pnl || 0), 0);
       const avail = Number(account.available_balance || 0);
       const invested = Number(account.invested_amount || 0);
       const initCap = Number(account.initial_capital || 100000);
@@ -471,7 +557,7 @@ Deno.serve(async (req: Request) => {
         indexMeta,
         angelConnected: !angelError && isAngelConfigured(),
         angelError,
-        openPositions,
+        openPositions: activeOpenPositions,
         closedPositions: closedPosRaw || [],
         transactions: txRaw || [],
         aiSignals: sigRaw || [],
@@ -798,7 +884,7 @@ Deno.serve(async (req: Request) => {
             auto_trade_active: true,
             selected_instrument: spec.symbol,
             auto_trade_activated_at: nowIso,
-            last_worker_status: `WAITING_FRESH_V12_SIGNAL (${spec.symbol})`,
+            last_worker_status: `FAST_SCALP_ACTIVE (${spec.symbol})`,
             updated_at: nowIso,
           })
           .eq("id", account.id)
@@ -806,10 +892,30 @@ Deno.serve(async (req: Request) => {
           .single();
 
         if (updErr) return jsonResponse({ error: updErr.message }, 500);
+
+        let instantTriggerStatus = "SCAN_TRIGGERED";
+        try {
+          const engineUrl = `${Deno.env.get("SUPABASE_URL")}/functions/v1/trading-engine?fast=true`;
+          const svcKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+          const engRes = await fetch(engineUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${svcKey}`,
+            },
+            body: "{}",
+          });
+          if (engRes.ok) {
+            const engJson = await engRes.json();
+            instantTriggerStatus = engJson?.workerStatus || "EXECUTED";
+          }
+        } catch {}
+
         return jsonResponse({
           success: true,
           account: updated,
-          message: `Auto Trade ENABLED for ${spec.symbol}. Waiting for the next new V12 signal completed after now (no immediate trade).`,
+          instantTriggerStatus,
+          message: `Auto Trade ENABLED for ${spec.symbol}. Fast scalp scan executed immediately.`,
         });
       } else {
         const nowIso = new Date().toISOString();
@@ -851,16 +957,16 @@ Deno.serve(async (req: Request) => {
       }
       if (allowedAlloc) patch.capital_allocation_mode = allowedAlloc;
       if (body.custom_allocation_amount !== undefined) patch.custom_allocation_amount = Math.max(500, Number(body.custom_allocation_amount));
-      if (body.risk_per_trade_pct !== undefined) patch.risk_per_trade_pct = Math.max(0.2, Math.min(15, Number(body.risk_per_trade_pct)));
+      if (body.risk_per_trade_pct !== undefined) patch.risk_per_trade_pct = Math.max(0.05, Math.min(25, Number(body.risk_per_trade_pct)));
       if (body.max_open_positions !== undefined) patch.max_open_positions = Math.max(1, Math.min(10, Math.round(Number(body.max_open_positions))));
-      if (body.max_trades_per_day !== undefined) patch.max_trades_per_day = Math.max(1, Math.min(100, Math.round(Number(body.max_trades_per_day))));
+      if (body.max_trades_per_day !== undefined) patch.max_trades_per_day = Math.max(1, Math.min(5000, Math.round(Number(body.max_trades_per_day))));
       if (body.max_daily_loss_amount !== undefined) patch.max_daily_loss_amount = Math.max(100, Number(body.max_daily_loss_amount));
       if (body.max_daily_loss_pct !== undefined) patch.max_daily_loss_pct = Math.max(0.5, Math.min(50, Number(body.max_daily_loss_pct)));
       if (body.daily_profit_target !== undefined) patch.daily_profit_target = Math.max(0, Number(body.daily_profit_target));
-      if (body.stop_loss_pct !== undefined) patch.stop_loss_pct = Math.max(0.1, Math.min(25, Number(body.stop_loss_pct)));
-      if (body.target_profit_pct !== undefined) patch.target_profit_pct = Math.max(0.2, Math.min(50, Number(body.target_profit_pct)));
-      if (body.indian_min_target_inr !== undefined) patch.indian_min_target_inr = Math.max(100, Number(body.indian_min_target_inr));
-      if (body.indian_max_loss_inr !== undefined) patch.indian_max_loss_inr = Math.max(200, Number(body.indian_max_loss_inr));
+      if (body.stop_loss_pct !== undefined) patch.stop_loss_pct = Math.max(0.02, Math.min(25, Number(body.stop_loss_pct)));
+      if (body.target_profit_pct !== undefined) patch.target_profit_pct = Math.max(0.02, Math.min(50, Number(body.target_profit_pct)));
+      if (body.indian_min_target_inr !== undefined) patch.indian_min_target_inr = Math.max(20, Number(body.indian_min_target_inr));
+      if (body.indian_max_loss_inr !== undefined) patch.indian_max_loss_inr = Math.max(20, Number(body.indian_max_loss_inr));
       if (body.max_capital_used_pct !== undefined) patch.max_capital_used_pct = Math.max(10, Math.min(100, Number(body.max_capital_used_pct)));
       if (body.selected_timeframe !== undefined) patch.selected_timeframe = String(body.selected_timeframe);
       if (body.equity_stocks_enabled !== undefined) patch.equity_stocks_enabled = Boolean(body.equity_stocks_enabled);
@@ -940,11 +1046,11 @@ Deno.serve(async (req: Request) => {
           .single();
         await supabase.from("transactions").insert({
           account_id: account.id,
-          tx_id: `TX-DEP-${Date.now()}`,
+          tx_id: `TX-ADD-${Date.now()}`,
           tx_type: "ADJUSTMENT",
           symbol: "VIRTUAL_INR",
           underlying: "VIRTUAL_INR",
-          side: "ADD_FUNDS",
+          side: "DEPOSIT",
           quantity: 1,
           lot_size: 1,
           price: amt,
@@ -1065,7 +1171,7 @@ Deno.serve(async (req: Request) => {
           ltp: bq.price,
           volume: bq.volume,
           oi: 0,
-          spreadPct: 0.0005,
+          spreadPct: 0.0001,
           approxDelta: 1.0,
         };
       } else if (body.token && body.exchange && body.option_symbol) {
@@ -1146,13 +1252,19 @@ Deno.serve(async (req: Request) => {
         }, 400);
       }
 
-      const slPct = isCrypto ? Math.max(0.2, Number(account.stop_loss_pct || 0.5)) / 100 : 0.12;
-      const tpPct = isCrypto ? Math.max(0.3, Number(account.target_profit_pct || 0.5)) / 100 : 0.2;
+      const slPct = isCrypto ? Math.max(0.02, Number(account.stop_loss_pct || 0.06)) / 100 : 0.05;
+      const tpPct = isCrypto ? Math.max(0.02, Number(account.target_profit_pct || 0.05)) / 100 : 0.08;
+      const btcMarginBudget = account.capital_allocation_mode === "CUSTOM"
+        ? Math.min(budget, Number(account.custom_allocation_amount || 100_000))
+        : Math.min(budget, 100_000);
+      const btcLeverage = 10;
       const qty = isCrypto
-        ? Math.floor(((budget / usdInrRate) / candidate.ltp) * 10000) / 10000
+        ? Math.max(0.01, Math.floor((((btcMarginBudget * btcLeverage) / usdInrRate) / candidate.ltp) * 10000) / 10000)
         : lots * candidate.lotSize;
 
       if (qty <= 0) return jsonResponse({ error: "Calculated order quantity is zero." }, 400);
+
+      const actualBtcMarginInr = isCrypto ? Math.round(((qty * candidate.ltp * usdInrRate) / btcLeverage) * 100) / 100 : qty * candidate.ltp;
 
       const isLongSide = isCrypto || candidate.optionType === "EQ" ? direction !== "SELL" : true;
       const stopLoss = Math.round((isLongSide ? candidate.ltp * (1 - slPct) : candidate.ltp * (1 + slPct)) * 100) / 100;
@@ -1198,7 +1310,7 @@ Deno.serve(async (req: Request) => {
         breakdown: {},
         suggestedLots: lots,
         suggestedQuantity: qty,
-        investedInr: isCrypto ? qty * candidate.ltp * usdInrRate : qty * candidate.ltp,
+        investedInr: actualBtcMarginInr,
         stopLoss,
         takeProfit,
         expectedProfitInr: 0,
@@ -1284,13 +1396,13 @@ Deno.serve(async (req: Request) => {
       const wins = closed.filter((t: any) => Number(t.realized_pnl || 0) > 0).length;
       return jsonResponse({
         account,
-        stats: {
+        summary: {
           totalTrades: closed.length,
           wins,
           losses: closed.length - wins,
-          winRatePct: closed.length ? Math.round((wins / closed.length) * 1000) / 10 : 0,
-          netRealizedPnl: Math.round(closed.reduce((s: number, t: any) => s + Number(t.realized_pnl || 0), 0) * 100) / 100,
-          totalChargesPaid: Number(account?.total_charges_paid || 0),
+          winRate: closed.length ? Math.round((wins / closed.length) * 1000) / 10 : 0,
+          netRealizedPnl: closed.reduce((s: number, t: any) => s + Number(t.realized_pnl || 0), 0),
+          totalCharges: closed.reduce((s: number, t: any) => s + Number(t.entry_charges || 0) + Number(t.exit_charges || 0), 0),
         },
         closedTrades: closed,
         transactions: transactions || [],
@@ -1302,23 +1414,21 @@ Deno.serve(async (req: Request) => {
       const symbol = (url.searchParams.get("symbol") || "NIFTY").trim().toUpperCase();
       const dateYmd = (url.searchParams.get("date") || indianSession.istDateStr).trim();
       const tf = (url.searchParams.get("timeframe") || "5m").trim();
-      const isCrypto = isCryptoInstrument(symbol);
 
-      if (isCrypto) {
+      if (isCryptoInstrument(symbol)) {
         const res = await fetchBitcoinHistoricalCandlesForDate(dateYmd, tf);
         if (!res.ok) return jsonResponse({ ok: false, error: res.error, candles: [] }, 404);
         const sessionCandles = res.candles.filter((c) => c.time >= res.sessionStartSec && c.time <= res.sessionEndSec);
         return jsonResponse({
           ok: true,
           symbol: "BITCOIN",
-          displayName: "Bitcoin (BTC/USDT)",
           exchange: "CRYPTO",
           date: dateYmd,
           timeframe: tf,
           sessionStartSec: res.sessionStartSec,
           sessionEndSec: res.sessionEndSec,
-          candles: res.candles,
           sessionCandlesCount: sessionCandles.length,
+          candles: res.candles,
           source: res.source,
         });
       }
@@ -1341,36 +1451,36 @@ Deno.serve(async (req: Request) => {
         timeframe: tf,
         sessionStartSec: res.sessionStartSec,
         sessionEndSec: res.sessionEndSec,
-        candles: res.candles,
         sessionCandlesCount: sessionCandles.length,
+        candles: res.candles,
         source: "Angel One SmartAPI Historical",
       });
     }
 
-    if (path === "/replay/sessions" && req.method === "GET") {
-      const { data: rows, error } = await supabase
+    if (path === "/historical-replay/sessions" && req.method === "GET") {
+      const { data: rows } = await supabase
         .from("replay_sessions")
         .select("*")
         .order("created_at", { ascending: false })
-        .limit(25);
-      if (error) return jsonResponse({ error: error.message }, 500);
-      return jsonResponse({ sessions: rows || [] });
+        .limit(30);
+      return jsonResponse({ ok: true, sessions: rows || [] });
     }
 
-    if (path === "/replay/run" && req.method === "POST") {
+    if (path === "/historical-replay" && req.method === "POST") {
       const body = await req.json();
       const symbol = String(body.symbol || "NIFTY").trim().toUpperCase();
       const dateYmd = String(body.date || indianSession.istDateStr).trim();
       const tf = String(body.timeframe || "5m").trim();
-      const isCrypto = isCryptoInstrument(symbol);
 
       const { data: account } = await supabase.from("paper_account").select("*").eq("id", "default").single();
       if (!account) return jsonResponse({ error: "Account not found" }, 404);
 
+      const isCrypto = isCryptoInstrument(symbol);
       let exchange = "CRYPTO";
       let token = "BTCUSDT";
       let lotSize = 1;
       let strikeStep = 50;
+
       let histMain: { ok: true; candles: CandleBar[]; sessionStartSec: number; sessionEndSec: number; source?: string } | { ok: false; error: string };
       let hist15m: { ok: true; candles: CandleBar[]; sessionStartSec: number; sessionEndSec: number; source?: string } | { ok: false; error: string };
 
@@ -1425,7 +1535,6 @@ Deno.serve(async (req: Request) => {
 
       for (let i = 0; i < allCandles.length; i++) {
         const bar = allCandles[i];
-        // Skip warmup bars before the selected session date, but keep them in slice [0..i]
         if (bar.time < histMain.sessionStartSec) continue;
 
         const sliceMain = allCandles.slice(0, i + 1);
@@ -1434,7 +1543,6 @@ Deno.serve(async (req: Request) => {
         const barIst = getIstDate(bar.time * 1000);
         const hhmm = barIst.getUTCHours() * 60 + barIst.getUTCMinutes();
 
-        // 1. Chronological position management (strictly using current bar OHLC, never future bars)
         if (openPos) {
           let exitPx: number | null = null;
           let exitReason = "";
@@ -1457,7 +1565,6 @@ Deno.serve(async (req: Request) => {
               }
             }
           } else {
-            // Simulate option premium movement from spot bar OHLC * delta
             const isBullOpt = openPos.optionType === "CE" || openPos.side === "BUY";
             const moveHi = isBullOpt ? bar.high - openPos.entrySpot : openPos.entrySpot - bar.low;
             const moveLo = isBullOpt ? bar.low - openPos.entrySpot : openPos.entrySpot - bar.high;
@@ -1482,7 +1589,7 @@ Deno.serve(async (req: Request) => {
 
           if (exitPx !== null) {
             const isLong = isCrypto ? openPos.side === "BUY" : true;
-            const fillExit = Math.round((isLong ? exitPx * 0.999 : exitPx * 1.001) * 100) / 100;
+            const fillExit = Math.round(exitPx * 100) / 100;
             const mult = isCrypto ? usdInrRate : 1;
             const grossInr = (isLong ? fillExit - openPos.fillEntry : openPos.fillEntry - fillExit) * openPos.quantity * mult;
             const exitTurnover = fillExit * openPos.quantity * mult;
@@ -1512,7 +1619,6 @@ Deno.serve(async (req: Request) => {
         if (openPos || bar.time < cooldownUntilSec) continue;
         if (!isCrypto && (hhmm < 9 * 60 + 20 || hhmm > 15 * 60 + 10)) continue;
 
-        // 2. Strictly zero-lookahead V12 + AI evaluation on slice [0..i]
         const v12Series = computeV12Engine(sliceMain);
         const latestSig = v12Series[v12Series.length - 1];
         if (!latestSig || latestSig.signal === "HOLD") continue;
@@ -1565,7 +1671,7 @@ Deno.serve(async (req: Request) => {
 
         if (aiEval.decision === "APPROVED") {
           const isLong = isCrypto ? isBull : true;
-          const fillEntry = Math.round((isLong ? candidate.ltp * 1.001 : candidate.ltp * 0.999) * 100) / 100;
+          const fillEntry = Math.round(candidate.ltp * 100) / 100;
           const mult = isCrypto ? usdInrRate : 1;
           const investedInr = Math.round(fillEntry * aiEval.suggestedQuantity * mult * 100) / 100;
           const entryCharges = isCrypto ? calcCryptoFee(investedInr) : calcIndianFnOCharges(investedInr, true);
@@ -1596,7 +1702,6 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      // Close any leftover open position at final session bar
       if (openPos) {
         const lastBar = allCandles[allCandles.length - 1];
         const isLong = isCrypto ? openPos.side === "BUY" : true;
