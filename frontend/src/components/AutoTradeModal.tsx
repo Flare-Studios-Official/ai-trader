@@ -88,7 +88,7 @@ export const AutoTradeModal: React.FC<AutoTradeModalProps> = ({
           <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 text-xs text-slate-700 flex items-start gap-2.5">
             <Sparkles className="w-4 h-4 text-[#3F5BD9] shrink-0 mt-0.5" />
             <div>
-              <span className="font-semibold text-slate-900">Zero Premature Entries:</span> Turning Auto Trade ON does NOT trade immediately. The cloud AI waits for the next newly closed V12 signal, verifies 6 market factors, selects a liquid option or BTC spot size, and trades strictly with virtual balance.
+              <span className="font-semibold text-slate-900">Instant Fast Scalp Brain Active:</span> Turning Auto Trade ON immediately scans 1m EMA 9/21, RSI 14 &amp; live ticks on the chosen open market and executes fast small-target trades automatically.
             </div>
           </div>
 

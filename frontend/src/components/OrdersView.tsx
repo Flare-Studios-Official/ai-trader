@@ -113,6 +113,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
                   const priceDiff = (tr.exit_price || 0) - tr.entry_price;
                   const isPriceUp = priceDiff >= 0;
+                  const isLongSide = tr.side === 'BUY' || tr.side === 'BUY_CE' || tr.side === 'BUY_PE';
+                  const isFavorableMove = isLongSide ? priceDiff >= 0 : priceDiff <= 0;
 
                   return (
                     <div key={tr.position_id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/60 transition-colors">
@@ -145,7 +147,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                           <span>
                             Entry {isCrypto ? formatUsd(tr.entry_price) : `₹${formatNumber(tr.entry_price)}`} → Exit{' '}
                             {isCrypto ? formatUsd(tr.exit_price || 0) : `₹${formatNumber(tr.exit_price || 0)}`}
-                            <span className={`ml-1 font-semibold text-[11px] ${isPriceUp ? 'text-emerald-600' : 'text-red-500'}`}>
+                            <span className={`ml-1 font-semibold text-[11px] ${isFavorableMove ? 'text-emerald-600' : 'text-red-500'}`}>
                               ({isPriceUp ? '+' : ''}{isCrypto ? formatUsd(priceDiff) : formatNumber(priceDiff)})
                             </span>
                           </span>
