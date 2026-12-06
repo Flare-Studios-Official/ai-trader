@@ -20,7 +20,9 @@ import {
 import {
   AICandidateContract,
   computeAllocatedBudget,
+  computeFastScalpSignal,
   computeV12Engine,
+  evaluateFastScalpTrade,
   evaluateWithAIBrain,
   STRATEGY_VERSION,
 } from "../_shared/quantEngine.ts";
@@ -155,35 +157,35 @@ async function refreshAllLiveQuotes(
   if (!qRes.ok) {
     angelError = qRes.error;
   } else {
-      for (const item of qRes.fetched) {
-        const key = `${item.exchange}:${item.symbolToken}`;
-        const meta = tokenMeta.get(key);
-        quoteByExchToken.set(key, item);
-        if (meta) {
-          quoteBySymbol.set(meta.symbol, item);
-          const hasValidPrice = Number(item.ltp) > 0;
-          cacheRows.push({
-            symbol: meta.symbol,
-            display_name: meta.displayName,
-            exchange: item.exchange,
-            token: String(item.symbolToken),
-            asset_type: meta.assetType,
-            ltp: item.ltp,
-            open_price: item.open,
-            high_price: item.high,
-            low_price: item.low,
-            close_price: item.close,
-            net_change: item.netChange,
-            percent_change: item.percentChange,
-            volume: item.tradeVolume || 0,
-            oi: item.opnInterest || 0,
-            feed_time: item.exchFeedTime || nowIso,
-            data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
-            source: "Angel One SmartAPI",
-            updated_at: nowIso,
-          });
-        }
+    for (const item of qRes.fetched) {
+      const key = `${item.exchange}:${item.symbolToken}`;
+      const meta = tokenMeta.get(key);
+      quoteByExchToken.set(key, item);
+      if (meta) {
+        quoteBySymbol.set(meta.symbol, item);
+        const hasValidPrice = Number(item.ltp) > 0;
+        cacheRows.push({
+          symbol: meta.symbol,
+          display_name: meta.displayName,
+          exchange: item.exchange,
+          token: String(item.symbolToken),
+          asset_type: meta.assetType,
+          ltp: item.ltp,
+          open_price: item.open,
+          high_price: item.high,
+          low_price: item.low,
+          close_price: item.close,
+          net_change: item.netChange,
+          percent_change: item.percentChange,
+          volume: item.tradeVolume || 0,
+          oi: item.opnInterest || 0,
+          feed_time: item.exchFeedTime || nowIso,
+          data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
+          source: "Angel One SmartAPI",
+          updated_at: nowIso,
+        });
       }
+    }
   }
 
   if (angelError) {
@@ -267,16 +269,15 @@ async function evaluateAndUpdatePositions(
       await closePaperPosition(supabase, account, pos, livePx, closeReason, usdInrRate);
       closedCount++;
     } else {
-      // Breakeven trailing stop protection once sufficiently in profit
       let nextStopLoss = Number(pos.stop_loss);
       if (isCrypto) {
-        if (isLong && livePx >= entryPx * 1.012) {
-          nextStopLoss = Math.max(nextStopLoss, Math.round(entryPx * 1.0055 * 100) / 100);
-        } else if (!isLong && livePx <= entryPx * 0.988) {
-          nextStopLoss = Math.min(nextStopLoss, Math.round(entryPx * 0.9945 * 100) / 100);
+        if (isLong && livePx >= entryPx * 1.0035) {
+          nextStopLoss = Math.max(nextStopLoss, Math.round(entryPx * 1.0010 * 100) / 100);
+        } else if (!isLong && livePx <= entryPx * 0.9965) {
+          nextStopLoss = Math.min(nextStopLoss, Math.round(entryPx * 0.9990 * 100) / 100);
         }
-      } else if (isLong && livePx >= entryPx * 1.15) {
-        nextStopLoss = Math.max(nextStopLoss, Math.round((entryPx + 2.5) * 100) / 100);
+      } else if (isLong && livePx >= entryPx * 1.05) {
+        nextStopLoss = Math.max(nextStopLoss, Math.round((entryPx + 1.0) * 100) / 100);
       }
 
       openUnrealizedInr += unrealizedInr;
@@ -310,8 +311,12 @@ async function evaluateAndUpdatePositions(
       const livePx = isCrypto
         ? btcPrice || Number(pos.current_price)
         : Number(quoteByExchToken.get(`${pos.exchange}:${pos.instrument_token}`)?.ltp || pos.current_price);
-      await closePaperPosition(supabase, latestAcc || account, pos, livePx, "Max Daily Loss Limit Guard", usdInrRate);
-      closedCount++;
+      const isLong = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
+      const isLosing = isLong ? livePx < Number(pos.entry_price) : livePx > Number(pos.entry_price);
+      if (isLosing) {
+        await closePaperPosition(supabase, latestAcc || account, pos, livePx, "Max Daily Loss Limit Guard", usdInrRate);
+        closedCount++;
+      }
     }
     await supabase
       .from("paper_account")
@@ -342,11 +347,11 @@ Deno.serve(async (req: Request) => {
   }
 
   const url = new URL(req.url);
-  const fastMode = url.searchParams.get("fast") === "true";
+  const _fastMode = url.searchParams.get("fast") === "true";
 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const lockUntilIso = new Date(nowMs + 50_000).toISOString();
+  const lockUntilIso = new Date(nowMs + 4_000).toISOString();
 
   const { data: lockedAcc, error: lockErr } = await supabase
     .from("paper_account")
@@ -480,13 +485,18 @@ Deno.serve(async (req: Request) => {
         workerStatus = `MANAGING_OPEN_${selected}`;
       } else if (openCount >= Number(account.max_open_positions || 2)) {
         workerStatus = "MAX_OPEN_POSITIONS_REACHED";
-      } else if (Number(account.today_trades_count || 0) >= Number(account.max_trades_per_day || 10)) {
+      } else if (Number(account.today_trades_count || 0) >= Number(account.max_trades_per_day || 5000)) {
         workerStatus = "MAX_DAILY_TRADES_REACHED";
       } else if (
         Number(account.daily_profit_target || 0) > 0 &&
         Number(account.today_realized_pnl || 0) >= Number(account.daily_profit_target)
       ) {
         workerStatus = "DAILY_PROFIT_TARGET_ACHIEVED";
+      } else if (
+        maxDailyLoss > 0 &&
+        Number(account.today_realized_pnl || 0) <= -maxDailyLoss
+      ) {
+        workerStatus = `DAILY_LOSS_LIMIT_REACHED (Today ₹${Number(account.today_realized_pnl).toFixed(0)})`;
       } else {
         const { data: cdRow } = await supabase
           .from("system_kv")
@@ -497,22 +507,22 @@ Deno.serve(async (req: Request) => {
         if (Date.now() < cdUntil) {
           workerStatus = `COOLDOWN_${selected}`;
         } else {
-          let res5m: { ok: true; candles: any[]; source?: string } | { ok: false; error: string };
-          let res15m: { ok: true; candles: any[]; source?: string } | { ok: false; error: string };
+          let res1m: { ok: true; candles: any[]; source?: string } | { ok: false; error: string };
           let instExch = "CRYPTO";
           let instTok = "BTCUSDT";
           let lotSz = 1;
           let isEqStock = false;
+          let liveSpotPx = 0;
 
           if (isCryptoSelected) {
-            res5m = await fetchBitcoinCandles("5m", 150);
-            res15m = await fetchBitcoinCandles("15m", 100);
+            res1m = await fetchBitcoinCandles("1m", 60);
+            liveSpotPx = Number(quotesRes.btcPrice || 0);
           } else if (CORE_INDICES[selected]) {
             const spec = CORE_INDICES[selected];
             instExch = spec.exchange;
             instTok = spec.token;
-            res5m = await fetchAngelCandles(supabase, instExch, instTok, "5m", 20_000);
-            res15m = await fetchAngelCandles(supabase, instExch, instTok, "15m", 45_000);
+            res1m = await fetchAngelCandles(supabase, instExch, instTok, "1m", 5_000);
+            liveSpotPx = Number(quotesRes.quoteBySymbol.get(selected)?.ltp || 0);
           } else {
             const { data: eqRow } = await supabase
               .from("instrument_master")
@@ -521,207 +531,173 @@ Deno.serve(async (req: Request) => {
               .limit(1)
               .maybeSingle();
             if (!eqRow) {
-              res5m = { ok: false, error: `Unknown instrument ${selected}` };
-              res15m = { ok: false, error: `Unknown instrument ${selected}` };
+              res1m = { ok: false, error: `Unknown instrument ${selected}` };
             } else {
               isEqStock = true;
               instExch = String(eqRow.exch_seg);
               instTok = String(eqRow.token);
               lotSz = Number(eqRow.lotsize || 1);
-              res5m = await fetchAngelCandles(supabase, instExch, instTok, "5m", 20_000);
-              res15m = await fetchAngelCandles(supabase, instExch, instTok, "15m", 45_000);
+              res1m = await fetchAngelCandles(supabase, instExch, instTok, "1m", 5_000);
+              liveSpotPx = Number(quotesRes.quoteBySymbol.get(selected)?.ltp || 0);
             }
           }
 
-          if (!res5m.ok) {
-            workerStatus = `DATA_UNAVAILABLE: ${res5m.error}`;
+          if (!res1m.ok && liveSpotPx <= 0) {
+            workerStatus = `DATA_UNAVAILABLE: ${!res1m.ok ? res1m.error : "Live price missing"}`;
           } else {
-            const nowSec = Math.floor(Date.now() / 1000);
-            const closed5m = res5m.candles.filter((c: any) => nowSec >= Number(c.time) + 300);
-            const raw15m = res15m.ok ? res15m.candles : [];
-            const closed15m = raw15m.filter((c: any) => nowSec >= Number(c.time) + 900);
+            const candles1m = res1m.ok ? res1m.candles : [];
+            const latestSig = computeFastScalpSignal(candles1m, liveSpotPx);
+            const sigTsIso = new Date().toISOString();
 
-            if (closed5m.length < 30) {
-              workerStatus = `INSUFFICIENT_CLOSED_CANDLES (${closed5m.length})`;
-            } else {
-              const v12Series = computeV12Engine(closed5m);
-              const latestSig = v12Series[v12Series.length - 1];
-              const activatedAtSec = account.auto_trade_activated_at
-                ? Math.floor(Date.parse(account.auto_trade_activated_at) / 1000)
-                : nowSec;
-              const barCloseSec = latestSig.barTime + 300;
-              const barTsIso = new Date(latestSig.barTime * 1000).toISOString();
+            await supabase.from("system_kv").upsert({
+              key: "live_scan_state",
+              value: {
+                underlying: selected,
+                timeframe: "1m",
+                barTime: latestSig.barTime,
+                trendDir: latestSig.trendDir,
+                signal: latestSig.signal,
+                rsi: latestSig.rsi,
+                chopIndex: latestSig.chopIndex,
+                atr: latestSig.atr,
+                fuelState: latestSig.fuelState,
+                closePrice: latestSig.closePrice,
+                waitingFreshAfterActivation: false,
+                updated_at: sigTsIso,
+              },
+              updated_at: sigTsIso,
+            });
 
-              await supabase.from("system_kv").upsert({
-                key: "live_scan_state",
-                value: {
-                  underlying: selected,
-                  timeframe: "5m",
-                  barTime: latestSig.barTime,
-                  trendDir: latestSig.trendDir,
-                  signal: latestSig.signal,
-                  rsi: latestSig.rsi,
-                  chopIndex: latestSig.chopIndex,
-                  atr: latestSig.atr,
-                  fuelState: latestSig.fuelState,
-                  closePrice: latestSig.closePrice,
-                  waitingFreshAfterActivation: barCloseSec <= activatedAtSec,
-                  updated_at: nowIso,
-                },
-                updated_at: nowIso,
-              });
+            const budgetInr = computeAllocatedBudget(account);
+            let candRes: { ok: true; candidate: AICandidateContract } | { ok: false; reason: string };
 
-              if (latestSig.signal === "HOLD") {
-                workerStatus = `SCANNING_${selected}_HOLD`;
-              } else if (barCloseSec <= activatedAtSec) {
-                workerStatus = `WAITING_NEW_SIGNAL_AFTER_ON (${selected})`;
+            if (isCryptoSelected) {
+              if (!quotesRes.btcPrice || quotesRes.btcPrice <= 0) {
+                candRes = { ok: false, reason: "Live Bitcoin quote unavailable" };
               } else {
-                const { data: dupSig } = await supabase
-                  .from("ai_signals")
-                  .select("id")
-                  .eq("account_id", account.id)
-                  .eq("symbol", selected)
-                  .eq("timeframe", "5m")
-                  .eq("bar_timestamp", barTsIso)
-                  .maybeSingle();
+                candRes = {
+                  ok: true,
+                  candidate: {
+                    symbol: "BITCOIN",
+                    token: "BTCUSDT",
+                    exchange: "CRYPTO",
+                    optionType: "SPOT",
+                    strikePrice: 0,
+                    expiryDate: "",
+                    lotSize: 1,
+                    ltp: quotesRes.btcPrice,
+                    volume: 0,
+                    oi: 0,
+                    spreadPct: 0.0001,
+                    approxDelta: 1.0,
+                  },
+                };
+              }
+            } else if (isEqStock) {
+              const q = quotesRes.quoteBySymbol.get(selected);
+              if (!q || q.ltp <= 0) {
+                candRes = { ok: false, reason: `Live Angel One quote unavailable for ${selected}` };
+              } else {
+                candRes = {
+                  ok: true,
+                  candidate: {
+                    symbol: selected,
+                    token: instTok,
+                    exchange: instExch,
+                    optionType: "EQ",
+                    strikePrice: 0,
+                    expiryDate: "",
+                    lotSize: lotSz,
+                    ltp: q.ltp,
+                    volume: q.tradeVolume || 0,
+                    oi: 0,
+                    spreadPct: 0.0005,
+                    approxDelta: 1.0,
+                  },
+                };
+              }
+            } else {
+              candRes = await selectRealOptionCandidate(
+                supabase,
+                selected,
+                latestSig.closePrice,
+                latestSig.signal === "BUY",
+                budgetInr,
+                todayIst,
+                istMinutes
+              );
+            }
 
-                if (dupSig) {
-                  workerStatus = `SIGNAL_ALREADY_PROCESSED_${selected}`;
-                } else {
-                  const budgetInr = computeAllocatedBudget(account);
-                  let candRes: { ok: true; candidate: AICandidateContract } | { ok: false; reason: string };
+            if (!candRes.ok) {
+              await supabase.from("ai_signals").upsert({
+                account_id: account.id,
+                symbol: selected,
+                exchange: instExch,
+                timeframe: "1m",
+                bar_timestamp: sigTsIso,
+                v12_signal: latestSig.signal,
+                v12_confidence: latestSig.confidence,
+                spot_price: latestSig.closePrice,
+                ai_decision: "REJECTED",
+                ai_score: 0,
+                ai_reason: candRes.reason,
+                strategy_version: STRATEGY_VERSION,
+                created_at: sigTsIso,
+              }, { onConflict: "account_id,symbol,timeframe,bar_timestamp" });
+              workerStatus = `CANDIDATE_REJECTED: ${candRes.reason}`;
+            } else {
+              const aiEval = evaluateFastScalpTrade(
+                latestSig,
+                account,
+                candRes.candidate,
+                quotesRes.usdInrRate,
+                isCryptoSelected
+              );
 
-                  if (isCryptoSelected) {
-                    if (!quotesRes.btcPrice || quotesRes.btcPrice <= 0) {
-                      candRes = { ok: false, reason: "Live Bitcoin quote unavailable" };
-                    } else {
-                      candRes = {
-                        ok: true,
-                        candidate: {
-                          symbol: "BITCOIN",
-                          token: "BTCUSDT",
-                          exchange: "CRYPTO",
-                          optionType: "SPOT",
-                          strikePrice: 0,
-                          expiryDate: "",
-                          lotSize: 1,
-                          ltp: quotesRes.btcPrice,
-                          volume: 0,
-                          oi: 0,
-                          spreadPct: 0.0005,
-                          approxDelta: 1.0,
-                        },
-                      };
-                    }
-                  } else if (isEqStock) {
-                    const q = quotesRes.quoteBySymbol.get(selected);
-                    if (!q || q.ltp <= 0) {
-                      candRes = { ok: false, reason: `Live Angel One quote unavailable for ${selected}` };
-                    } else {
-                      candRes = {
-                        ok: true,
-                        candidate: {
-                          symbol: selected,
-                          token: instTok,
-                          exchange: instExch,
-                          optionType: "EQ",
-                          strikePrice: 0,
-                          expiryDate: "",
-                          lotSize: lotSz,
-                          ltp: q.ltp,
-                          volume: q.tradeVolume || 0,
-                          oi: 0,
-                          spreadPct: 0.001,
-                          approxDelta: 1.0,
-                        },
-                      };
-                    }
-                  } else {
-                    candRes = await selectRealOptionCandidate(
-                      supabase,
-                      selected,
-                      latestSig.closePrice,
-                      latestSig.signal === "BUY",
-                      budgetInr,
-                      todayIst,
-                      istMinutes
-                    );
-                  }
+              const dataSrcLabel = isCryptoSelected
+                ? quotesRes.btcSource
+                : "Angel One SmartAPI";
 
-                  if (!candRes.ok) {
-                    await supabase.from("ai_signals").upsert({
-                      account_id: account.id,
-                      symbol: selected,
-                      exchange: instExch,
-                      timeframe: "5m",
-                      bar_timestamp: barTsIso,
-                      v12_signal: latestSig.signal,
-                      v12_confidence: latestSig.confidence,
-                      spot_price: latestSig.closePrice,
-                      ai_decision: "REJECTED",
-                      ai_score: 0,
-                      ai_reason: candRes.reason,
-                      created_at: nowIso,
-                    }, { onConflict: "account_id,symbol,timeframe,bar_timestamp" });
-                    workerStatus = `CANDIDATE_REJECTED: ${candRes.reason}`;
-                  } else {
-                    const aiEval = evaluateWithAIBrain(
-                      latestSig,
-                      closed5m,
-                      closed15m,
-                      account,
-                      candRes.candidate,
-                      quotesRes.usdInrRate,
-                      isCryptoSelected
-                    );
+              await supabase.from("ai_signals").upsert({
+                account_id: account.id,
+                symbol: selected,
+                exchange: candRes.candidate.exchange,
+                timeframe: "1m",
+                bar_timestamp: sigTsIso,
+                v12_signal: latestSig.signal,
+                v12_confidence: latestSig.confidence,
+                spot_price: latestSig.closePrice,
+                ai_decision: aiEval.decision,
+                ai_score: aiEval.score,
+                ai_reason: aiEval.reason,
+                selected_option_symbol: candRes.candidate.symbol,
+                selected_option_token: candRes.candidate.token,
+                selected_option_ltp: candRes.candidate.ltp,
+                lot_size: candRes.candidate.lotSize,
+                factor_breakdown: aiEval.breakdown,
+                warnings: aiEval.warnings,
+                data_source: dataSrcLabel,
+                strategy_version: STRATEGY_VERSION,
+                created_at: sigTsIso,
+              }, { onConflict: "account_id,symbol,timeframe,bar_timestamp" });
 
-                    const dataSrcLabel = isCryptoSelected
-                      ? quotesRes.btcSource
-                      : "Angel One SmartAPI";
-
-                    await supabase.from("ai_signals").upsert({
-                      account_id: account.id,
-                      symbol: selected,
-                      exchange: candRes.candidate.exchange,
-                      timeframe: "5m",
-                      bar_timestamp: barTsIso,
-                      v12_signal: latestSig.signal,
-                      v12_confidence: latestSig.confidence,
-                      spot_price: latestSig.closePrice,
-                      ai_decision: aiEval.decision,
-                      ai_score: aiEval.score,
-                      ai_reason: aiEval.reason,
-                      selected_option_symbol: candRes.candidate.symbol,
-                      selected_option_token: candRes.candidate.token,
-                      selected_option_ltp: candRes.candidate.ltp,
-                      lot_size: candRes.candidate.lotSize,
-                      factor_breakdown: aiEval.breakdown,
-                      warnings: aiEval.warnings,
-                      data_source: dataSrcLabel,
-                      strategy_version: STRATEGY_VERSION,
-                      created_at: nowIso,
-                    }, { onConflict: "account_id,symbol,timeframe,bar_timestamp" });
-
-                    if (aiEval.decision === "APPROVED") {
-                      const openRes = await openPaperPosition(
-                        supabase,
-                        account,
-                        candRes.candidate,
-                        latestSig,
-                        aiEval,
-                        selected,
-                        quotesRes.usdInrRate,
-                        isCryptoSelected,
-                        dataSrcLabel
-                      );
-                      workerStatus = openRes.ok
-                        ? `EXECUTED_${candRes.candidate.symbol} (${openRes.positionId})`
-                        : `EXECUTION_BLOCKED: ${openRes.error}`;
-                    } else {
-                      workerStatus = `AI_REJECTED_${selected} (${aiEval.score}/100)`;
-                    }
-                  }
-                }
+              if (aiEval.decision === "APPROVED") {
+                const openRes = await openPaperPosition(
+                  supabase,
+                  account,
+                  candRes.candidate,
+                  latestSig,
+                  aiEval,
+                  selected,
+                  quotesRes.usdInrRate,
+                  isCryptoSelected,
+                  dataSrcLabel
+                );
+                workerStatus = openRes.ok
+                  ? `EXECUTED_${candRes.candidate.symbol} (${openRes.positionId})`
+                  : `EXECUTION_BLOCKED: ${openRes.error}`;
+              } else {
+                workerStatus = `AI_REJECTED_${selected} (${aiEval.score}/100)`;
               }
             }
           }
@@ -735,34 +711,11 @@ Deno.serve(async (req: Request) => {
       .eq("account_id", account.id)
       .eq("status", "OPEN");
 
-    if (!fastMode && activePosAfter && activePosAfter.length > 0) {
-      await new Promise((r) => setTimeout(r, 22_000));
-      const { data: accLatest } = await supabase.from("paper_account").select("*").eq("id", account.id).single();
-      const { data: posLatest } = await supabase
-        .from("positions")
-        .select("*")
-        .eq("account_id", account.id)
-        .eq("status", "OPEN");
-      if (accLatest && posLatest && posLatest.length > 0 && !accLatest.kill_switch_active) {
-        const q2 = await refreshAllLiveQuotes(supabase, posLatest, [selected]);
-        await evaluateAndUpdatePositions(
-          supabase,
-          accLatest,
-          posLatest,
-          q2.quoteByExchToken,
-          q2.btcPrice,
-          q2.usdInrRate,
-          getIndianMarketSession().shouldSquareOffIntraday
-        );
-      }
-    }
-
     await supabase
       .from("paper_account")
       .update({
         last_worker_run_at: new Date().toISOString(),
         last_worker_status: workerStatus,
-        updated_at: new Date().toISOString(),
       })
       .eq("id", account.id);
 
