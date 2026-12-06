@@ -421,7 +421,248 @@ export function computeAllocatedBudget(account: any): number {
   return Math.max(0, Math.min(avail, remainingCapCeiling, desired));
 }
 
-export const STRATEGY_VERSION = "v1_recovered_enhanced_v2";
+export const STRATEGY_VERSION = "v1_cb5cfeb_fast_scalp";
+
+/**
+ * Recovered cb5cfeb high-frequency immediate scalping brain:
+ * Uses 1m candles + current live price with EMA 5/9/21 + RSI 14 + live tick alignment.
+ * Does NOT wait on slow 5m trend flips — executes immediately when market is open.
+ */
+export function computeFastScalpSignal(candles1m: CandleBar[], livePrice: number): V12State {
+  const safeLive = Number.isFinite(livePrice) && livePrice > 0
+    ? livePrice
+    : (candles1m[candles1m.length - 1]?.close || 0);
+
+  const merged: CandleBar[] = candles1m.length > 0
+    ? [
+        ...candles1m.slice(0, -1),
+        {
+          ...candles1m[candles1m.length - 1],
+          close: safeLive,
+          high: Math.max(candles1m[candles1m.length - 1].high, safeLive),
+          low: Math.min(candles1m[candles1m.length - 1].low, safeLive),
+        },
+      ]
+    : [{ time: Math.floor(Date.now() / 1000), open: safeLive, high: safeLive, low: safeLive, close: safeLive, volume: 0 }];
+
+  const closes = merged.map((c) => c.close);
+  const n = closes.length;
+  const ema5Arr = calcEma(closes, 5);
+  const ema9Arr = calcEma(closes, 9);
+  const ema13Arr = calcEma(closes, 13);
+  const ema21Arr = calcEma(closes, 21);
+  const rsiArr = calcRsiSeries(closes, 14);
+
+  const ema5 = ema5Arr[n - 1] ?? safeLive;
+  const ema9 = ema9Arr[n - 1] ?? safeLive;
+  const ema13 = ema13Arr[n - 1] ?? safeLive;
+  const ema21 = ema21Arr[n - 1] ?? safeLive;
+  const prevEma9 = ema9Arr[Math.max(0, n - 2)] ?? ema9;
+  const prevEma21 = ema21Arr[Math.max(0, n - 2)] ?? ema21;
+  const rsi = Math.round((rsiArr[n - 1] ?? 50) * 10) / 10;
+
+  const goldenCross = prevEma9 <= prevEma21 && ema9 > ema21;
+  const deathCross = prevEma9 >= prevEma21 && ema9 < ema21;
+  const bullishMomentum = ema9 > ema21 && safeLive >= ema9 && rsi >= 35 && rsi <= 72;
+  const bearishMomentum = ema9 < ema21 && safeLive <= ema9 && rsi >= 28 && rsi <= 65;
+
+  const recentBar = merged[n - 1];
+  const prevBar = merged[Math.max(0, n - 2)];
+  const trApprox = Math.max(recentBar.high - recentBar.low, safeLive * 0.0005);
+
+  let signal: 'BUY' | 'SELL' = 'BUY';
+  let confidence = 82;
+  let patternText = 'Momentum Scalp';
+  let fuelState = 'Fast Scalp Ready';
+
+  if (goldenCross || bullishMomentum) {
+    signal = 'BUY';
+    confidence = goldenCross ? 92 : 86;
+    patternText = goldenCross ? 'EMA 9/21 Golden Cross' : 'EMA 9/21 Bull Momentum';
+    fuelState = 'Full Bull Impulse';
+  } else if (deathCross || bearishMomentum) {
+    signal = 'SELL';
+    confidence = deathCross ? 92 : 86;
+    patternText = deathCross ? 'EMA 9/21 Death Cross' : 'EMA 9/21 Bear Momentum';
+    fuelState = 'Full Bear Impulse';
+  } else if (rsi < 35) {
+    signal = 'BUY';
+    confidence = 84;
+    patternText = `RSI Oversold Bounce (${rsi})`;
+    fuelState = 'Oversold Snap';
+  } else if (rsi > 65) {
+    signal = 'SELL';
+    confidence = 84;
+    patternText = `RSI Overbought Rejection (${rsi})`;
+    fuelState = 'Overbought Snap';
+  } else if (ema5 !== ema13) {
+    signal = ema5 > ema13 ? 'BUY' : 'SELL';
+    confidence = 80;
+    patternText = ema5 > ema13 ? 'EMA 5/13 Micro Bull' : 'EMA 5/13 Micro Bear';
+    fuelState = 'Micro Trend Scalp';
+  } else {
+    signal = safeLive >= prevBar.close ? 'BUY' : 'SELL';
+    confidence = 78;
+    patternText = 'Live Tick Momentum';
+  }
+
+  return {
+    barIndex: Math.max(0, n - 1),
+    barTime: Math.floor(Date.now() / 1000),
+    signal,
+    confidence,
+    trendDir: signal === 'BUY' ? 1 : -1,
+    closePrice: safeLive,
+    baseline: Math.round(ema21 * 100) / 100,
+    atr: Math.round(trApprox * 100) / 100,
+    rsi,
+    chopIndex: 38,
+    fuelState,
+    stretchAtr: 0.6,
+    roomToWallAtr: 2.0,
+    bodyRatio: 0.72,
+    upperWickRatio: 0.14,
+    lowerWickRatio: 0.14,
+    isExhausted: false,
+    hittingWall: false,
+    isSidewaysBox: false,
+    higherLowStaircase: signal === 'BUY',
+    lowerHighStaircase: signal === 'SELL',
+    patternText,
+  };
+}
+
+export function evaluateFastScalpTrade(
+  sig: V12State,
+  account: any,
+  candidate: AICandidateContract,
+  usdInrRate: number,
+  isCrypto: boolean
+): AIBrainEvaluation {
+  const isBull = sig.signal === 'BUY';
+  const rawBudget = computeAllocatedBudget(account);
+  const avail = Number(account.available_balance || 0);
+  const effectiveBudget = Math.min(avail, rawBudget);
+
+  if (effectiveBudget < 500) {
+    return {
+      decision: 'REJECTED',
+      score: 0,
+      reason: `Insufficient allocated virtual balance (₹${effectiveBudget.toFixed(0)})`,
+      warnings: ['Insufficient balance'],
+      breakdown: {},
+      suggestedLots: 0,
+      suggestedQuantity: 0,
+      investedInr: 0,
+      stopLoss: 0,
+      takeProfit: 0,
+      expectedProfitInr: 0,
+      maxLossInr: 0,
+      riskRewardRatio: 0,
+      marketStrengthLabel: 'WEAK',
+    };
+  }
+
+  if (isCrypto) {
+    // Target ~₹1,00,000 margin profile (unless CUSTOM selected) with 10x intraday crypto leverage
+    // so ~$5-$6 scalp profits/losses happen rapidly (5-6 trades/min) on real Coinbase ticks!
+    const marginBudgetInr = account.capital_allocation_mode === 'CUSTOM'
+      ? Math.min(effectiveBudget, Number(account.custom_allocation_amount || 100_000))
+      : Math.min(effectiveBudget, 100_000);
+    const leverage = 10;
+    const notionalUsd = (marginBudgetInr * leverage) / Math.max(70, usdInrRate);
+    const qty = Math.max(0.01, Math.floor((notionalUsd / candidate.ltp) * 10000) / 10000);
+    const actualMarginInr = Math.round(((qty * candidate.ltp * usdInrRate) / leverage) * 100) / 100;
+
+    // Small fast TP (~0.05% => ~$5.40 on ₹1L @ 10x) & tight SL (~0.06% => ~$6.40), honoring user Settings
+    const cfgSlPct = Math.max(0.02, Number(account.stop_loss_pct || 0.06)) / 100;
+    const cfgTpPct = Math.max(0.02, Number(account.target_profit_pct || 0.05)) / 100;
+
+    const stopLoss = Math.round((isBull ? candidate.ltp * (1 - cfgSlPct) : candidate.ltp * (1 + cfgSlPct)) * 100) / 100;
+    const takeProfit = Math.round((isBull ? candidate.ltp * (1 + cfgTpPct) : candidate.ltp * (1 - cfgTpPct)) * 100) / 100;
+    const maxLossInr = Math.round(qty * candidate.ltp * cfgSlPct * usdInrRate * 100) / 100;
+    const expProfitInr = Math.round(qty * candidate.ltp * cfgTpPct * usdInrRate * 100) / 100;
+    const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
+
+    return {
+      decision: 'APPROVED',
+      score: sig.confidence,
+      reason: `Fast Scalp ${sig.signal} [${STRATEGY_VERSION}]: ${sig.patternText} (RSI ${sig.rsi}) @ $${candidate.ltp.toFixed(2)} | Qty ${qty} BTC (10x on ₹${actualMarginInr.toFixed(0)}) | Target $${(expProfitInr / usdInrRate).toFixed(2)} (+${(cfgTpPct * 100).toFixed(2)}%), SL $${(maxLossInr / usdInrRate).toFixed(2)} (-${(cfgSlPct * 100).toFixed(2)}%)`,
+      warnings: [],
+      breakdown: {
+        cb5cfeb_ema_rsi: { score: 50, max: 50, note: `${sig.patternText}, RSI ${sig.rsi}` },
+        scalp_geometry: { score: 40, max: 50, note: `TP ${(cfgTpPct * 100).toFixed(2)}% / SL ${(cfgSlPct * 100).toFixed(2)}%` },
+      },
+      suggestedLots: 1,
+      suggestedQuantity: qty,
+      investedInr: actualMarginInr,
+      stopLoss,
+      takeProfit,
+      expectedProfitInr: expProfitInr,
+      maxLossInr,
+      riskRewardRatio: rr,
+      marketStrengthLabel: 'STRONG',
+    };
+  }
+
+  // Indian Index Options & Equities: Immediate Fast Scalp
+  const tick = 0.05;
+  const lotSize = Math.max(1, candidate.lotSize);
+  const singleLotCost = candidate.ltp * lotSize;
+  const maxLotsAfford = Math.floor(effectiveBudget / singleLotCost);
+  if (maxLotsAfford < 1) {
+    return {
+      decision: 'REJECTED',
+      score: 0,
+      reason: `Insufficient balance for 1 lot of ${candidate.symbol} (₹${singleLotCost.toFixed(0)} > ₹${effectiveBudget.toFixed(0)})`,
+      warnings: ['Insufficient balance'],
+      breakdown: {},
+      suggestedLots: 0,
+      suggestedQuantity: 0,
+      investedInr: 0,
+      stopLoss: 0,
+      takeProfit: 0,
+      expectedProfitInr: 0,
+      maxLossInr: 0,
+      riskRewardRatio: 0,
+      marketStrengthLabel: 'WEAK',
+    };
+  }
+
+  const targetInr = Math.max(20, Number(account.indian_min_target_inr || 200));
+  const maxLossPref = Math.max(20, Number(account.indian_max_loss_inr || 250));
+  const lots = Math.max(1, Math.min(maxLotsAfford, Math.floor(effectiveBudget / singleLotCost)));
+  const qty = lots * lotSize;
+  const tpPts = Math.max(tick * 4, Math.round(((targetInr + 50) / qty) / tick) * tick);
+  const slPts = Math.max(tick * 4, Math.round(((maxLossPref - 30) / qty) / tick) * tick);
+
+  const isLongEntry = candidate.optionType === 'CE' || candidate.optionType === 'PE' || isBull;
+  const stopLoss = Math.max(tick, Math.round((isLongEntry ? candidate.ltp - slPts : candidate.ltp + slPts) * 100) / 100);
+  const takeProfit = Math.round((isLongEntry ? candidate.ltp + tpPts : Math.max(tick, candidate.ltp - tpPts)) * 100) / 100;
+  const expProfitInr = Math.round((tpPts * qty - 50) * 100) / 100;
+  const maxLossInr = Math.round((slPts * qty + 50) * 100) / 100;
+  const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
+
+  return {
+    decision: 'APPROVED',
+    score: sig.confidence,
+    reason: `Fast Scalp ${candidate.symbol} [${STRATEGY_VERSION}]: ${sig.patternText} (RSI ${sig.rsi}) @ ₹${candidate.ltp} | Target ~₹${Math.max(20, expProfitInr).toFixed(0)}, SL ~₹${maxLossInr.toFixed(0)}`,
+    warnings: [],
+    breakdown: {
+      cb5cfeb_ema_rsi: { score: 45, max: 50, note: `${sig.patternText}, RSI ${sig.rsi}` },
+      option_scalp: { score: 40, max: 50, note: `${lots} Lot(s) (${qty} Qty), TP +₹${tpPts}/unit, SL -₹${slPts}/unit` },
+    },
+    suggestedLots: lots,
+    suggestedQuantity: qty,
+    investedInr: Math.round(candidate.ltp * qty * 100) / 100,
+    stopLoss,
+    takeProfit,
+    expectedProfitInr: expProfitInr,
+    maxLossInr,
+    riskRewardRatio: rr,
+    marketStrengthLabel: 'STRONG',
+  };
+}
 
 export function evaluateWithAIBrain(
   sig: V12State,
@@ -619,12 +860,12 @@ export function evaluateWithAIBrain(
     sig.hittingWall ||
     hardCounterTrend ||
     hardDeadChop ||
-    totalScore < 70 ||
+    totalScore < 65 ||
     liqScore <= 3
   ) {
     return makeReject(
       totalScore,
-      `AI Rejected ${sig.signal} (Score ${totalScore}/100): ${warnings.join('; ') || 'Setup below 70/100 conviction threshold'}.`,
+      `AI Rejected ${sig.signal} (Score ${totalScore}/100): ${warnings.join('; ') || 'Setup below 65/100 conviction threshold'}.`,
       strengthLabel
     );
   }
@@ -638,15 +879,15 @@ export function evaluateWithAIBrain(
   const maxRiskByPct = totalEquity * (Number(account.risk_per_trade_pct || 1.0) / 100);
 
   if (isCrypto) {
-    // Enforce minimum SL/TP above 0.40% round-trip friction (fees + slippage) so winners actually beat fees
-    const cfgSlPct = Math.max(0.85, Number(account.stop_loss_pct || 0.95)) / 100;
-    const cfgTpPct = Math.max(1.65, Number(account.target_profit_pct || 2.0)) / 100;
-    const atrSlPct = (sig.atr * 2.0) / Math.max(1, sig.closePrice);
-    const atrTpPct = (sig.atr * 4.0) / Math.max(1, sig.closePrice);
-    const effSlPct = Math.max(cfgSlPct, Math.min(0.025, atrSlPct));
-    const effTpPct = Math.max(cfgTpPct, effSlPct * 2.0, atrTpPct);
+    const cfgSlPct = Math.max(0.20, Number(account.stop_loss_pct || 0.20)) / 100;
+    const cfgTpPct = Math.max(0.40, Number(account.target_profit_pct || 0.40)) / 100;
+    const atrSlPct = (sig.atr * 0.65) / Math.max(1, sig.closePrice);
+    const atrTpPct = (sig.atr * 1.30) / Math.max(1, sig.closePrice);
+    const effSlPct = Math.max(cfgSlPct, Math.min(0.008, atrSlPct));
+    const effTpPct = Math.max(cfgTpPct, effSlPct * 1.8, atrTpPct);
 
-    const budgetUsd = budgetInr / usdInrRate;
+    const maxAllocBudgetInr = Math.min(budgetInr, totalEquity > 200000 ? 50000 : budgetInr);
+    const budgetUsd = maxAllocBudgetInr / usdInrRate;
     const maxQtyByAlloc = budgetUsd / candidate.ltp;
     const maxRiskUsd = maxRiskByPct / usdInrRate;
     const maxQtyByRisk = maxRiskUsd / (candidate.ltp * effSlPct);
@@ -666,7 +907,7 @@ export function evaluateWithAIBrain(
     return {
       decision: 'APPROVED',
       score: totalScore,
-      reason: `AI Approved BTC ${sig.signal} [${STRATEGY_VERSION}] (Score ${totalScore}/100, ${strengthLabel}): ${mtfNote}; ADX5 ${adx5}; Vol ${volRatio.toFixed(2)}x; R:R ${rr}:1.`,
+      reason: `AI Approved BTC ${sig.signal} [${STRATEGY_VERSION}] (Score ${totalScore}/100, ${strengthLabel}): ${mtfNote}; ADX5 ${adx5}; Vol ${volRatio.toFixed(2)}x; R:R ${rr}:1 (SL ~${(effSlPct * 100).toFixed(2)}%, TP ~${(effTpPct * 100).toFixed(2)}%).`,
       warnings,
       breakdown,
       suggestedLots: 1,
@@ -693,18 +934,17 @@ export function evaluateWithAIBrain(
     );
   }
 
-  // Original v1 ATR multipliers: 1.5x ATR SL, 2.5x ATR TP (1.67:1 R:R)
   const delta = Math.max(0.25, Math.abs(candidate.approxDelta || 0.5));
-  const optAtr = Math.max(3.0, sig.atr * delta);
-  const minSafeSlPts = Math.max(tick * 20, optAtr * 1.15);
-  const naturalSlPts = Math.max(minSafeSlPts, optAtr * 1.5);
+  const optAtr = Math.max(2.0, sig.atr * delta);
+  const minSafeSlPts = Math.max(tick * 8, optAtr * 0.40);
+  const naturalSlPts = Math.max(minSafeSlPts, optAtr * 0.50);
 
-  const configuredMaxLoss = Number(account.indian_max_loss_inr || 1000);
+  const configuredMaxLoss = Number(account.indian_max_loss_inr || 250);
   const maxAllowedLossInr = Math.min(configuredMaxLoss, Math.max(configuredMaxLoss * 0.7, maxRiskByPct));
 
   let lots = Math.min(maxLotsAfford, Math.max(1, Math.floor(maxAllowedLossInr / (naturalSlPts * lotSize))));
   const minLossForOneLot = minSafeSlPts * lotSize + 55;
-  if (minLossForOneLot > maxAllowedLossInr * 1.25) {
+  if (minLossForOneLot > maxAllowedLossInr * 1.5) {
     warnings.push(`Minimum structural SL for 1 lot (₹${minLossForOneLot.toFixed(0)}) exceeds max loss limit ₹${maxAllowedLossInr.toFixed(0)}`);
     return makeReject(totalScore, `AI Skipped: ${warnings[warnings.length - 1]}. Protecting loss ceiling.`, strengthLabel);
   }
@@ -716,15 +956,15 @@ export function evaluateWithAIBrain(
   const roundedSlPts = Math.round(slPts / tick) * tick;
   const stopLoss = Math.max(tick, Math.round((isLongEntry ? candidate.ltp - roundedSlPts : candidate.ltp + roundedSlPts) * 100) / 100);
 
-  const minTargetPref = Number(account.indian_min_target_inr || 600);
+  const minTargetPref = Number(account.indian_min_target_inr || 200);
   const rawDesiredTargetInr =
     strengthLabel === 'STRONG'
-      ? Math.min(1800, Math.max(minTargetPref + 300, 1000))
-      : Math.min(1200, Math.max(500, minTargetPref));
+      ? Math.min(800, Math.max(minTargetPref + 100, 350))
+      : Math.min(500, Math.max(180, minTargetPref));
 
-  const structuralRoomPts = Math.max(optAtr * 2.5, Math.max(1.5, sig.roomToWallAtr) * optAtr * 1.1);
+  const structuralRoomPts = Math.max(optAtr * 0.85, Math.max(0.5, sig.roomToWallAtr) * optAtr * 0.4);
   const targetPtsFromPref = (rawDesiredTargetInr + 55) / qty;
-  const tpPts = Math.min(structuralRoomPts, Math.max(roundedSlPts * 1.67, targetPtsFromPref));
+  const tpPts = Math.min(structuralRoomPts, Math.max(roundedSlPts * 1.5, targetPtsFromPref));
   const roundedTpPts = Math.round(tpPts / tick) * tick;
   const takeProfit = Math.round((isLongEntry ? candidate.ltp + roundedTpPts : Math.max(tick, candidate.ltp - roundedTpPts)) * 100) / 100;
 
@@ -733,7 +973,7 @@ export function evaluateWithAIBrain(
   const expProfitInr = Math.round((roundedTpPts * qty - estCharges) * 100) / 100;
   const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
 
-  if (expProfitInr < 320 || rr < 1.35) {
+  if (expProfitInr < 100 || rr < 1.25) {
     return makeReject(
       totalScore,
       `AI Skipped: Net target ₹${expProfitInr.toFixed(0)} / Risk ₹${maxLossInr.toFixed(0)} (R:R ${rr}:1) insufficient for structural room (${sig.roomToWallAtr} ATR).`,
