@@ -56,9 +56,12 @@ export const AccountView: React.FC<AccountViewProps> = ({
   const [fundsModal, setFundsModal] = useState<'ADD' | 'WITHDRAW' | null>(null);
   const [fundAmount, setFundAmount] = useState('25000');
   const [saving, setSaving] = useState(false);
+  const [isDirty, setIsDirty] = useState(false);
   const [notice, setNotice] = useState<{ ok: boolean; msg: string } | null>(null);
 
+  // Sync from server only when user has NO unsaved edits so 1-second background polling never wipes input changes
   useEffect(() => {
+    if (isDirty) return;
     setAllocMode(account.capital_allocation_mode);
     setCustomAlloc(String(account.custom_allocation_amount));
     setTradingMode(normalizeMode(account.trading_mode));
@@ -72,12 +75,21 @@ export const AccountView: React.FC<AccountViewProps> = ({
     setBtcSlPct(String(account.stop_loss_pct));
     setBtcTpPct(String(account.target_profit_pct));
     setMaxCapPct(String(account.max_capital_used_pct));
-  }, [account.updated_at]);
+  }, [account.updated_at, isDirty]);
 
-  const saveControls = async (overrideMode?: 'REALTIME_PAPER' | 'PREVIOUS_MARKET' | 'REALTIME_REAL') => {
+  const toNum = (val: string, fallback: number): number => {
+    const n = Number(val);
+    return val.trim() !== '' && Number.isFinite(n) ? n : fallback;
+  };
+
+  const saveControls = async (
+    overrideMode?: 'REALTIME_PAPER' | 'PREVIOUS_MARKET' | 'REALTIME_REAL',
+    overrideAlloc?: 'ONE_THIRD' | 'TWO_THIRDS' | 'FULL' | 'CUSTOM'
+  ) => {
     setSaving(true);
     setNotice(null);
     const chosenMode = overrideMode || tradingMode;
+    const chosenAlloc = overrideAlloc || allocMode;
     if (chosenMode === 'REALTIME_REAL') {
       setNotice({ ok: false, msg: 'Realtime Real Trading is disabled (Coming Soon). Paper trading only.' });
       setSaving(false);
@@ -86,19 +98,20 @@ export const AccountView: React.FC<AccountViewProps> = ({
     try {
       await updateAccountSettings({
         trading_mode: chosenMode,
-        capital_allocation_mode: allocMode,
-        custom_allocation_amount: Number(customAlloc) || 33333,
-        risk_per_trade_pct: Number(riskPct) || 1,
-        max_open_positions: Number(maxOpenPos) || 2,
-        max_trades_per_day: Number(maxTradesDay) || 10,
-        max_daily_loss_amount: Number(maxDailyLoss) || 1500,
-        daily_profit_target: Number(dailyTarget) || 3000,
-        indian_min_target_inr: Number(indianMinTarget) || 500,
-        indian_max_loss_inr: Number(indianMaxLoss) || 700,
-        stop_loss_pct: Number(btcSlPct) || 0.5,
-        target_profit_pct: Number(btcTpPct) || 0.5,
-        max_capital_used_pct: Number(maxCapPct) || 100,
+        capital_allocation_mode: chosenAlloc,
+        custom_allocation_amount: toNum(customAlloc, 33333),
+        risk_per_trade_pct: toNum(riskPct, 1),
+        max_open_positions: toNum(maxOpenPos, 2),
+        max_trades_per_day: toNum(maxTradesDay, 500),
+        max_daily_loss_amount: toNum(maxDailyLoss, 1500),
+        daily_profit_target: toNum(dailyTarget, 5000),
+        indian_min_target_inr: toNum(indianMinTarget, 200),
+        indian_max_loss_inr: toNum(indianMaxLoss, 250),
+        stop_loss_pct: toNum(btcSlPct, 0.06),
+        target_profit_pct: toNum(btcTpPct, 0.05),
+        max_capital_used_pct: toNum(maxCapPct, 100),
       });
+      setIsDirty(false);
       setNotice({ ok: true, msg: 'Trading & risk controls saved permanently to cloud.' });
       onRefreshOverview();
     } catch (e: any) {
@@ -318,7 +331,14 @@ export const AccountView: React.FC<AccountViewProps> = ({
             ).map((opt) => (
               <button
                 key={opt.id}
-                onClick={() => setAllocMode(opt.id)}
+                onClick={() => {
+                  setAllocMode(opt.id);
+                  if (opt.id === 'CUSTOM') {
+                    setIsDirty(true);
+                  } else {
+                    saveControls(undefined, opt.id);
+                  }
+                }}
                 className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors ${
                   allocMode === opt.id
                     ? 'bg-[#3F5BD9] border-[#3F5BD9] text-white'
@@ -336,7 +356,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
               <input
                 type="number"
                 value={customAlloc}
-                onChange={(e) => setCustomAlloc(e.target.value)}
+                onChange={(e) => { setIsDirty(true); setCustomAlloc(e.target.value); }}
                 className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-900 outline-none focus:border-[#3F5BD9]"
               />
             </div>
@@ -348,9 +368,9 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <label className="block text-[11px] font-semibold text-slate-600">Risk / Trade (%)</label>
             <input
               type="number"
-              step="0.1"
+              step="0.05"
               value={riskPct}
-              onChange={(e) => setRiskPct(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setRiskPct(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -359,7 +379,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={maxOpenPos}
-              onChange={(e) => setMaxOpenPos(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setMaxOpenPos(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -368,7 +388,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={maxTradesDay}
-              onChange={(e) => setMaxTradesDay(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setMaxTradesDay(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -377,7 +397,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={maxDailyLoss}
-              onChange={(e) => setMaxDailyLoss(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setMaxDailyLoss(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -386,7 +406,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={dailyTarget}
-              onChange={(e) => setDailyTarget(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setDailyTarget(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -395,7 +415,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={maxCapPct}
-              onChange={(e) => setMaxCapPct(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setMaxCapPct(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -404,7 +424,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={indianMinTarget}
-              onChange={(e) => setIndianMinTarget(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setIndianMinTarget(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -413,7 +433,7 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <input
               type="number"
               value={indianMaxLoss}
-              onChange={(e) => setIndianMaxLoss(e.target.value)}
+              onChange={(e) => { setIsDirty(true); setIndianMaxLoss(e.target.value); }}
               className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 font-semibold text-slate-900"
             />
           </div>
@@ -422,16 +442,16 @@ export const AccountView: React.FC<AccountViewProps> = ({
             <div className="grid grid-cols-2 gap-1.5 mt-1">
               <input
                 type="number"
-                step="0.1"
+                step="0.01"
                 value={btcSlPct}
-                onChange={(e) => setBtcSlPct(e.target.value)}
+                onChange={(e) => { setIsDirty(true); setBtcSlPct(e.target.value); }}
                 className="w-full rounded-xl border border-slate-200 px-2 py-2 font-semibold text-slate-900"
               />
               <input
                 type="number"
-                step="0.1"
+                step="0.01"
                 value={btcTpPct}
-                onChange={(e) => setBtcTpPct(e.target.value)}
+                onChange={(e) => { setIsDirty(true); setBtcTpPct(e.target.value); }}
                 className="w-full rounded-xl border border-slate-200 px-2 py-2 font-semibold text-slate-900"
               />
             </div>
