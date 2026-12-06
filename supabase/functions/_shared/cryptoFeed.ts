@@ -60,29 +60,45 @@ async function fetchWithTimeout(url: string, timeoutMs = 5000): Promise<Response
 
 export async function fetchBitcoinQuote(): Promise<CryptoQuoteResult | { ok: false; error: string }> {
   try {
-    const res = await fetchWithTimeout("https://api.exchange.coinbase.com/products/BTC-USD/stats", 4500);
-    if (res.ok) {
-      const s = await res.json();
-      const price = Number(s.last);
-      const open = Number(s.open) || price;
-      const high = Number(s.high) || price;
-      const low = Number(s.low) || price;
-      const vol = Number(s.volume) || 0;
-      if (price > 0) {
-        const change = price - open;
-        const changePct = open > 0 ? (change / open) * 100 : 0;
-        return {
-          ok: true,
-          price: Math.round(price * 100) / 100,
-          open: Math.round(open * 100) / 100,
-          high: Math.round(high * 100) / 100,
-          low: Math.round(low * 100) / 100,
-          change: Math.round(change * 100) / 100,
-          changePct: Math.round(changePct * 100) / 100,
-          volume: vol,
-          source: "Coinbase Exchange",
-        };
-      }
+    const [tickerRes, statsRes] = await Promise.all([
+      fetchWithTimeout("https://api.exchange.coinbase.com/products/BTC-USD/ticker", 3500).catch(() => null),
+      fetchWithTimeout("https://api.exchange.coinbase.com/products/BTC-USD/stats", 3500).catch(() => null),
+    ]);
+
+    let price = 0;
+    let vol = 0;
+    if (tickerRes && tickerRes.ok) {
+      const t = await tickerRes.json();
+      price = Number(t.price || t.ask || t.bid || 0);
+      vol = Number(t.volume || 0);
+    }
+
+    let open = price;
+    let high = price;
+    let low = price;
+    if (statsRes && statsRes.ok) {
+      const s = await statsRes.json();
+      if (price <= 0) price = Number(s.last || 0);
+      open = Number(s.open) || price;
+      high = Number(s.high) || price;
+      low = Number(s.low) || price;
+      if (vol <= 0) vol = Number(s.volume) || 0;
+    }
+
+    if (price > 0) {
+      const change = price - open;
+      const changePct = open > 0 ? (change / open) * 100 : 0;
+      return {
+        ok: true,
+        price: Math.round(price * 100) / 100,
+        open: Math.round(open * 100) / 100,
+        high: Math.round(high * 100) / 100,
+        low: Math.round(low * 100) / 100,
+        change: Math.round(change * 100) / 100,
+        changePct: Math.round(changePct * 100) / 100,
+        volume: vol,
+        source: "Coinbase Exchange",
+      };
     }
   } catch {}
 

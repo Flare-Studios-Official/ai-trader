@@ -12,8 +12,9 @@ export function calcIndianFnOCharges(turnover: number, isBuy: boolean): number {
   return Math.round((brokerage + stt + exchange + gst + sebi + stamp) * 100) / 100;
 }
 
-export function calcCryptoFee(turnoverInr: number): number {
-  return Math.round(turnoverInr * 0.001 * 100) / 100;
+export function calcCryptoFee(_turnoverInr: number): number {
+  // Flat ₹20 paper brokerage per order (matching cb5cfeb fast-scalp fee structure)
+  return 20.0;
 }
 
 export async function selectRealOptionCandidate(
@@ -128,12 +129,12 @@ export async function openPaperPosition(
   isCrypto: boolean,
   dataSource: string
 ): Promise<{ ok: true; positionId: string } | { ok: false; error: string }> {
-  const slipPct = 0.001;
   const isLongContract =
     candidate.optionType === "CE" || candidate.optionType === "PE"
       ? true
       : v12Sig.signal === "BUY";
-  const fillPrice = Math.round((isLongContract ? candidate.ltp * (1 + slipPct) : candidate.ltp * (1 - slipPct)) * 100) / 100;
+  // Exact real-time market fill price so buy/sell prices always match the live chart
+  const fillPrice = Math.round(candidate.ltp * 100) / 100;
 
   const side = isCrypto
     ? v12Sig.signal
@@ -143,9 +144,12 @@ export async function openPaperPosition(
     ? "BUY_PE"
     : v12Sig.signal;
 
-  const investedInr = isCrypto
+  const notionalInr = isCrypto
     ? Math.round(fillPrice * aiEval.suggestedQuantity * usdInrRate * 100) / 100
     : Math.round(fillPrice * aiEval.suggestedQuantity * 100) / 100;
+  const investedInr = isCrypto && aiEval.investedInr > 0
+    ? Math.round(aiEval.investedInr * 100) / 100
+    : notionalInr;
 
   const entryCharges = isCrypto
     ? calcCryptoFee(investedInr)
@@ -244,8 +248,8 @@ export async function closePaperPosition(
 ): Promise<{ realizedPnlInr: number }> {
   const isCrypto = pos.asset_type === "CRYPTO_SPOT" || pos.symbol.includes("BTC");
   const isLongContract = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
-  const slipPct = 0.001;
-  const filledExit = Math.round((isLongContract ? marketExitPrice * (1 - slipPct) : marketExitPrice * (1 + slipPct)) * 100) / 100;
+  // Exact real-time market exit price matching live tick
+  const filledExit = Math.round(marketExitPrice * 100) / 100;
 
   const qty = Number(pos.quantity);
   const entryPx = Number(pos.entry_price);
@@ -304,9 +308,10 @@ export async function closePaperPosition(
     currency: pos.currency || "INR",
   });
 
+  // Immediate re-entry ready (no 5-minute lockout, matching cb5cfeb high-frequency brain)
   await supabase.from("system_kv").upsert({
     key: `cooldown:${pos.underlying}`,
-    value: { until_ms: Date.now() + 300_000, closed_at: nowIso },
+    value: { until_ms: Date.now() + 1000, closed_at: nowIso },
     updated_at: nowIso,
   });
 
