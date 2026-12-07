@@ -836,8 +836,12 @@ export function evaluateSmartScalpTrade(
     const qty = Math.max(0.01, Math.floor((notionalUsd / candidate.ltp) * 10000) / 10000);
     const actualMarginInr = Math.round(((qty * candidate.ltp * usdInrRate) / leverage) * 100) / 100;
 
-    const cfgSlPct = Math.max(0.05, Number(account.stop_loss_pct || 0.06)) / 100;
-    const cfgTpPct = Math.max(0.05, Number(account.target_profit_pct || 0.06)) / 100;
+    // Enforce 0.05% floor for 1s/1m live scalping, and scale to >= 0.85x ATR on replay/wider bars to avoid intra-bar wick stop-outs
+    const isReplay = Boolean((account as any).__isReplay);
+    const atrFloorSlPct = isReplay ? (sig.atr * 0.85) / Math.max(1, candidate.ltp) : 0.0005;
+    const atrFloorTpPct = isReplay ? (sig.atr * 1.35) / Math.max(1, candidate.ltp) : 0.0005;
+    const cfgSlPct = Math.max(0.0005, atrFloorSlPct, Number(account.stop_loss_pct || 0.06) / 100);
+    const cfgTpPct = Math.max(0.0005, atrFloorTpPct, cfgSlPct * 1.5, Number(account.target_profit_pct || 0.06) / 100);
 
     const stopLoss = Math.round((isBull ? candidate.ltp * (1 - cfgSlPct) : candidate.ltp * (1 + cfgSlPct)) * 100) / 100;
     const takeProfit = Math.round((isBull ? candidate.ltp * (1 + cfgTpPct) : candidate.ltp * (1 - cfgTpPct)) * 100) / 100;
@@ -909,21 +913,32 @@ export function evaluateSmartScalpTrade(
     };
   }
 
-  const targetInr = Math.max(80, Number(account.indian_min_target_inr || 200));
-  const maxLossPref = Math.max(80, Number(account.indian_max_loss_inr || 250));
-  const lots = Math.max(1, Math.min(maxLotsAfford, Math.floor(effectiveBudget / singleLotCost)));
+  const isEquity = candidate.optionType === 'EQ';
+  const delta = isEquity ? 1.0 : Math.max(0.3, Math.abs(candidate.approxDelta || 0.5));
+  const instAtr = Math.max(isEquity ? candidate.ltp * 0.002 : 3.0, sig.atr * delta);
+  const slPts = Math.max(tick * 12, Math.round((instAtr * 0.75) / tick) * tick);
+  const tpPts = Math.max(slPts * 1.5, Math.round((instAtr * 1.25) / tick) * tick);
+
+  const totalEquity = Number(account.available_balance || 0) + Number(account.invested_amount || 0);
+  const riskCapInr = Math.max(
+    Number(account.indian_max_loss_inr || 500),
+    totalEquity * (Math.min(2, Number(account.risk_per_trade_pct || 1)) / 100)
+  );
+  const maxLotsByRisk = Math.max(1, Math.floor(riskCapInr / (slPts * lotSize)));
+  const lots = isEquity
+    ? Math.max(1, Math.min(maxLotsAfford, Math.floor(Math.min(effectiveBudget, 100_000) / singleLotCost)))
+    : Math.max(1, Math.min(maxLotsAfford, maxLotsByRisk, 5));
   const qty = lots * lotSize;
-  const tpPts = Math.max(tick * 6, Math.round(((targetInr + 55) / qty) / tick) * tick);
-  const slPts = Math.max(tick * 6, Math.round(((maxLossPref - 35) / qty) / tick) * tick);
 
   const isLongEntry = candidate.optionType === 'CE' || candidate.optionType === 'PE' || isBull;
   const stopLoss = Math.max(tick, Math.round((isLongEntry ? candidate.ltp - slPts : candidate.ltp + slPts) * 100) / 100);
   const takeProfit = Math.round((isLongEntry ? candidate.ltp + tpPts : Math.max(tick, candidate.ltp - tpPts)) * 100) / 100;
-  const expProfitInr = Math.round((tpPts * qty - 55) * 100) / 100;
-  const maxLossInr = Math.round((slPts * qty + 55) * 100) / 100;
+  const estCharges = isEquity ? 45 : 65;
+  const expProfitInr = Math.round((tpPts * qty - estCharges) * 100) / 100;
+  const maxLossInr = Math.round((slPts * qty + estCharges) * 100) / 100;
   const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
 
-  if (expProfitInr < 50 || rr < 0.7) {
+  if (expProfitInr < 50 || rr < 1.1) {
     return {
       decision: 'REJECTED',
       score: sig.confidence,
