@@ -421,124 +421,388 @@ export function computeAllocatedBudget(account: any): number {
   return Math.max(0, Math.min(avail, remainingCapCeiling, desired));
 }
 
-export const STRATEGY_VERSION = "v1_cb5cfeb_fast_scalp";
+export const STRATEGY_VERSION = "v2_smart_scalp";
 
-/**
- * Recovered cb5cfeb high-frequency immediate scalping brain:
- * Uses 1m candles + current live price with EMA 5/9/21 + RSI 14 + live tick alignment.
- * Does NOT wait on slow 5m trend flips — executes immediately when market is open.
- */
-export function computeFastScalpSignal(candles1m: CandleBar[], livePrice: number): V12State {
+export interface SmartScalpSignal extends V12State {
+  marketTrend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
+  buyScore: number;
+  sellScore: number;
+  adx: number;
+  ema9: number;
+  ema21: number;
+  ema50: number;
+  warnings: string[];
+  breakdown: Record<string, { score: number; max: number; note: string }>;
+  decisionReason: string;
+}
+
+export function computeSmartScalpSignal(
+  candles1m: CandleBar[],
+  livePrice: number,
+  candlesHtf: CandleBar[] = []
+): SmartScalpSignal {
   const safeLive = Number.isFinite(livePrice) && livePrice > 0
     ? livePrice
     : (candles1m[candles1m.length - 1]?.close || 0);
 
-  const merged: CandleBar[] = candles1m.length > 0
-    ? [
-        ...candles1m.slice(0, -1),
-        {
-          ...candles1m[candles1m.length - 1],
-          close: safeLive,
-          high: Math.max(candles1m[candles1m.length - 1].high, safeLive),
-          low: Math.min(candles1m[candles1m.length - 1].low, safeLive),
-        },
-      ]
-    : [{ time: Math.floor(Date.now() / 1000), open: safeLive, high: safeLive, low: safeLive, close: safeLive, volume: 0 }];
-
-  const closes = merged.map((c) => c.close);
-  const n = closes.length;
-  const ema5Arr = calcEma(closes, 5);
-  const ema9Arr = calcEma(closes, 9);
-  const ema13Arr = calcEma(closes, 13);
-  const ema21Arr = calcEma(closes, 21);
-  const rsiArr = calcRsiSeries(closes, 14);
-
-  const ema5 = ema5Arr[n - 1] ?? safeLive;
-  const ema9 = ema9Arr[n - 1] ?? safeLive;
-  const ema13 = ema13Arr[n - 1] ?? safeLive;
-  const ema21 = ema21Arr[n - 1] ?? safeLive;
-  const prevEma9 = ema9Arr[Math.max(0, n - 2)] ?? ema9;
-  const prevEma21 = ema21Arr[Math.max(0, n - 2)] ?? ema21;
-  const rsi = Math.round((rsiArr[n - 1] ?? 50) * 10) / 10;
-
-  const goldenCross = prevEma9 <= prevEma21 && ema9 > ema21;
-  const deathCross = prevEma9 >= prevEma21 && ema9 < ema21;
-  const bullishMomentum = ema9 > ema21 && safeLive >= ema9 && rsi >= 35 && rsi <= 72;
-  const bearishMomentum = ema9 < ema21 && safeLive <= ema9 && rsi >= 28 && rsi <= 65;
-
-  const recentBar = merged[n - 1];
-  const prevBar = merged[Math.max(0, n - 2)];
-  const trApprox = Math.max(recentBar.high - recentBar.low, safeLive * 0.0005);
-
-  let signal: 'BUY' | 'SELL' = 'BUY';
-  let confidence = 82;
-  let patternText = 'Momentum Scalp';
-  let fuelState = 'Fast Scalp Ready';
-
-  if (goldenCross || bullishMomentum) {
-    signal = 'BUY';
-    confidence = goldenCross ? 92 : 86;
-    patternText = goldenCross ? 'EMA 9/21 Golden Cross' : 'EMA 9/21 Bull Momentum';
-    fuelState = 'Full Bull Impulse';
-  } else if (deathCross || bearishMomentum) {
-    signal = 'SELL';
-    confidence = deathCross ? 92 : 86;
-    patternText = deathCross ? 'EMA 9/21 Death Cross' : 'EMA 9/21 Bear Momentum';
-    fuelState = 'Full Bear Impulse';
-  } else if (rsi < 35) {
-    signal = 'BUY';
-    confidence = 84;
-    patternText = `RSI Oversold Bounce (${rsi})`;
-    fuelState = 'Oversold Snap';
-  } else if (rsi > 65) {
-    signal = 'SELL';
-    confidence = 84;
-    patternText = `RSI Overbought Rejection (${rsi})`;
-    fuelState = 'Overbought Snap';
-  } else if (ema5 !== ema13) {
-    signal = ema5 > ema13 ? 'BUY' : 'SELL';
-    confidence = 80;
-    patternText = ema5 > ema13 ? 'EMA 5/13 Micro Bull' : 'EMA 5/13 Micro Bear';
-    fuelState = 'Micro Trend Scalp';
-  } else {
-    signal = safeLive >= prevBar.close ? 'BUY' : 'SELL';
-    confidence = 78;
-    patternText = 'Live Tick Momentum';
+  if (safeLive <= 0 || candles1m.length < 20) {
+    return {
+      barIndex: 0,
+      barTime: Math.floor(Date.now() / 1000),
+      signal: 'HOLD',
+      confidence: 0,
+      trendDir: 1,
+      closePrice: safeLive,
+      baseline: safeLive,
+      atr: 0,
+      rsi: 50,
+      chopIndex: 50,
+      fuelState: 'Insufficient History',
+      stretchAtr: 0,
+      roomToWallAtr: 0,
+      bodyRatio: 0,
+      upperWickRatio: 0,
+      lowerWickRatio: 0,
+      isExhausted: false,
+      hittingWall: false,
+      isSidewaysBox: true,
+      higherLowStaircase: false,
+      lowerHighStaircase: false,
+      patternText: 'Insufficient Candles',
+      marketTrend: 'SIDEWAYS',
+      buyScore: 0,
+      sellScore: 0,
+      adx: 0,
+      ema9: safeLive,
+      ema21: safeLive,
+      ema50: safeLive,
+      warnings: ['Insufficient candle history (<20 bars) or invalid live price'],
+      breakdown: {},
+      decisionReason: 'HOLD: Insufficient market candle history for reliable technical analysis.',
+    };
   }
 
+  const lastRaw = candles1m[candles1m.length - 1];
+  const merged: CandleBar[] = [
+    ...candles1m.slice(0, -1),
+    {
+      ...lastRaw,
+      close: safeLive,
+      high: Math.max(lastRaw.high, safeLive),
+      low: Math.min(lastRaw.low, safeLive),
+    },
+  ];
+
+  const n = merged.length;
+  const highs = merged.map((c) => c.high);
+  const lows = merged.map((c) => c.low);
+  const closes = merged.map((c) => c.close);
+
+  const ema9Arr = calcEma(closes, 9);
+  const ema21Arr = calcEma(closes, 21);
+  const ema50Arr = calcEma(closes, 50);
+  const rsiArr = calcRsiSeries(closes, 14);
+  const adx = calcAdx(merged, 14);
+
+  const ema9 = ema9Arr[n - 1] ?? safeLive;
+  const ema21 = ema21Arr[n - 1] ?? safeLive;
+  const ema50 = ema50Arr[n - 1] ?? safeLive;
+  const prevEma9 = ema9Arr[Math.max(0, n - 2)] ?? ema9;
+  const rsi = Math.round((rsiArr[n - 1] ?? 50) * 10) / 10;
+
+  const tr = new Array<number>(n).fill(0);
+  tr[0] = highs[0] - lows[0];
+  for (let i = 1; i < n; i++) {
+    tr[i] = Math.max(
+      highs[i] - lows[i],
+      Math.abs(highs[i] - closes[i - 1]),
+      Math.abs(lows[i] - closes[i - 1])
+    );
+  }
+  const atrArr = calcRma(tr, 10);
+  const minTick = Math.max(0.01, safeLive * 0.0001);
+  const atr = Math.max(Number.isFinite(atrArr[n - 1]) ? atrArr[n - 1] : tr[n - 1], minTick);
+
+  let chopIndex = 50;
+  if (n >= 14) {
+    let sTr = 0, hMax = -Infinity, lMin = Infinity;
+    for (let j = n - 14; j < n; j++) {
+      sTr += tr[j];
+      if (highs[j] > hMax) hMax = highs[j];
+      if (lows[j] < lMin) lMin = lows[j];
+    }
+    const rng = Math.max(hMax - lMin, minTick);
+    chopIndex = Math.round(Math.min(100, Math.max(0, (100 * Math.log10(sTr / rng)) / Math.log10(14))) * 10) / 10;
+  }
+
+  const bar = merged[n - 1];
+  const prevBar = merged[n - 2];
+  const prev2Bar = merged[Math.max(0, n - 3)];
+  const fullRng = Math.max(bar.high - bar.low, minTick);
+  const bodySz = Math.abs(bar.close - bar.open);
+  const bodyRatio = Math.round((bodySz / fullRng) * 100) / 100;
+  const uWickRatio = Math.round(((bar.high - Math.max(bar.open, bar.close)) / fullRng) * 100) / 100;
+  const lWickRatio = Math.round(((Math.min(bar.open, bar.close) - bar.low) / fullRng) * 100) / 100;
+
+  const higherLowStair = bar.low >= prevBar.low && prevBar.low >= prev2Bar.low && bar.close > prevBar.close;
+  const lowerHighStair = bar.high <= prevBar.high && prevBar.high <= prev2Bar.high && bar.close < prevBar.close;
+
+  let srHigh = -Infinity, srLow = Infinity;
+  for (let j = Math.max(0, n - 16); j < n - 1; j++) {
+    if (highs[j] > srHigh) srHigh = highs[j];
+    if (lows[j] < srLow) srLow = lows[j];
+  }
+  const roomCeilAtr = Math.round(((srHigh - safeLive) / atr) * 100) / 100;
+  const roomFloorAtr = Math.round(((safeLive - srLow) / atr) * 100) / 100;
+
+  let l3 = bar.low, h3 = bar.high;
+  for (let j = Math.max(0, n - 3); j < n; j++) {
+    if (lows[j] < l3) l3 = lows[j];
+    if (highs[j] > h3) h3 = highs[j];
+  }
+  const bullStretch = Math.round(((safeLive - l3) / atr) * 100) / 100;
+  const bearStretch = Math.round(((h3 - safeLive) / atr) * 100) / 100;
+  const bullExhausted = bullStretch >= 2.2;
+  const bearExhausted = bearStretch >= 2.2;
+
+  let htfBias: 1 | -1 | 0 = 0;
+  if (candlesHtf.length >= 25) {
+    const htfV12 = computeV12Engine(candlesHtf);
+    const lastHtf = htfV12[htfV12.length - 1];
+    if (lastHtf) htfBias = lastHtf.trendDir;
+  }
+
+  const isSidewaysBox = chopIndex > 61.5 || adx < 16;
+  let marketTrend: 'BULLISH' | 'BEARISH' | 'SIDEWAYS' = 'SIDEWAYS';
+  if (!isSidewaysBox) {
+    if (ema9 > ema21 && safeLive >= ema21) marketTrend = 'BULLISH';
+    else if (ema9 < ema21 && safeLive <= ema21) marketTrend = 'BEARISH';
+  }
+
+  const emaRising = ema9 > prevEma9;
+  const emaFalling = ema9 < prevEma9;
+  const liveAboveOpen = safeLive > bar.open || safeLive > prevBar.close;
+  const liveBelowOpen = safeLive < bar.open || safeLive < prevBar.close;
+
+  let buyTrend = 0;
+  if (ema9 > ema21 && ema21 > ema50) buyTrend += 15;
+  else if (ema9 > ema21 || safeLive > ema50) buyTrend += 8;
+  if (htfBias === 1) buyTrend += 10;
+  else if (htfBias === 0) buyTrend += 5;
+
+  let buyMom = 0;
+  if (rsi >= 48 && rsi <= 66) buyMom += 10;
+  else if (rsi >= 38 && rsi < 48 && liveAboveOpen) buyMom += 7;
+  else if (rsi > 66 && rsi <= 71) buyMom += 4;
+  if (emaRising && liveAboveOpen) buyMom += 10;
+  else if (liveAboveOpen) buyMom += 5;
+
+  let buyCandle = 0;
+  if (bar.close >= bar.open && bodyRatio >= 0.42 && uWickRatio <= 0.30) buyCandle += 12;
+  else if (lWickRatio >= 0.45 && uWickRatio <= 0.25) buyCandle += 10;
+  else if (bar.close >= bar.open) buyCandle += 5;
+  if (higherLowStair) buyCandle += 8;
+  else if (!bullExhausted) buyCandle += 4;
+
+  let buyVolSr = 0;
+  if (chopIndex < 52 && adx >= 20) buyVolSr += 12;
+  else if (chopIndex <= 60 && adx >= 16) buyVolSr += 7;
+  if (roomCeilAtr >= 0.6) buyVolSr += 8;
+  else if (roomCeilAtr >= 0.25 || safeLive > srHigh) buyVolSr += 5;
+
+  let buyTiming = !bullExhausted ? 8 : 0;
+  if (Math.abs(safeLive - ema9) <= atr * 1.1) buyTiming += 7;
+  else if (Math.abs(safeLive - ema21) <= atr * 1.5) buyTiming += 4;
+
+  const buyScore = Math.round(Math.min(100, buyTrend + buyMom + buyCandle + buyVolSr + buyTiming));
+
+  let sellTrend = 0;
+  if (ema9 < ema21 && ema21 < ema50) sellTrend += 15;
+  else if (ema9 < ema21 || safeLive < ema50) sellTrend += 8;
+  if (htfBias === -1) sellTrend += 10;
+  else if (htfBias === 0) sellTrend += 5;
+
+  let sellMom = 0;
+  if (rsi >= 34 && rsi <= 52) sellMom += 10;
+  else if (rsi > 52 && rsi <= 62 && liveBelowOpen) sellMom += 7;
+  else if (rsi >= 29 && rsi < 34) sellMom += 4;
+  if (emaFalling && liveBelowOpen) sellMom += 10;
+  else if (liveBelowOpen) sellMom += 5;
+
+  let sellCandle = 0;
+  if (bar.close <= bar.open && bodyRatio >= 0.42 && lWickRatio <= 0.30) sellCandle += 12;
+  else if (uWickRatio >= 0.45 && lWickRatio <= 0.25) sellCandle += 10;
+  else if (bar.close <= bar.open) sellCandle += 5;
+  if (lowerHighStair) sellCandle += 8;
+  else if (!bearExhausted) sellCandle += 4;
+
+  let sellVolSr = 0;
+  if (chopIndex < 52 && adx >= 20) sellVolSr += 12;
+  else if (chopIndex <= 60 && adx >= 16) sellVolSr += 7;
+  if (roomFloorAtr >= 0.6) sellVolSr += 8;
+  else if (roomFloorAtr >= 0.25 || safeLive < srLow) sellVolSr += 5;
+
+  let sellTiming = !bearExhausted ? 8 : 0;
+  if (Math.abs(safeLive - ema9) <= atr * 1.1) sellTiming += 7;
+  else if (Math.abs(safeLive - ema21) <= atr * 1.5) sellTiming += 4;
+
+  const sellScore = Math.round(Math.min(100, sellTrend + sellMom + sellCandle + sellVolSr + sellTiming));
+
+  const warnings: string[] = [];
+  if (chopIndex > 61.5) warnings.push(`Choppy sideways market (Chop ${chopIndex} > 61.5)`);
+  if (adx < 16) warnings.push(`Weak trend strength (ADX ${adx} < 16)`);
+
+  const buyBlocked =
+    rsi > 72 ||
+    bullExhausted ||
+    (roomCeilAtr > -0.1 && roomCeilAtr < 0.25 && !higherLowStair) ||
+    !liveAboveOpen ||
+    (htfBias === -1 && ema9 <= ema21);
+
+  const sellBlocked =
+    rsi < 28 ||
+    bearExhausted ||
+    (roomFloorAtr > -0.1 && roomFloorAtr < 0.25 && !lowerHighStair) ||
+    !liveBelowOpen ||
+    (htfBias === 1 && ema9 >= ema21);
+
+  let signal: 'BUY' | 'SELL' | 'HOLD' = 'HOLD';
+  let confidence = Math.max(buyScore, sellScore);
+  let patternText = 'Neutral / Waiting';
+  let fuelState = 'Standby (HOLD)';
+  let decisionReason = '';
+
+  const minConviction = 64;
+  const minMargin = 12;
+
+  if (isSidewaysBox) {
+    signal = 'HOLD';
+    decisionReason = `HOLD: Market is ${marketTrend} (${warnings.join('; ')}). Avoiding chop.`;
+  } else if (buyScore >= minConviction && buyScore >= sellScore + minMargin && !buyBlocked) {
+    signal = 'BUY';
+    confidence = buyScore;
+    patternText = higherLowStair ? 'Bullish Staircase' : bodyRatio >= 0.65 ? 'Bull Impulse' : 'EMA Bull Pullback';
+    fuelState = bullStretch <= 1.2 ? 'Fresh Bull Fuel' : 'Moderate Bull Fuel';
+    decisionReason = `BUY (${buyScore}/100 vs SELL ${sellScore}): Trend ${marketTrend}, EMA9>${ema21.toFixed(1)}, RSI ${rsi}, ADX ${adx}, Chop ${chopIndex}, Room +${roomCeilAtr} ATR.`;
+  } else if (sellScore >= minConviction && sellScore >= buyScore + minMargin && !sellBlocked) {
+    signal = 'SELL';
+    confidence = sellScore;
+    patternText = lowerHighStair ? 'Bearish Staircase' : bodyRatio >= 0.65 ? 'Bear Impulse' : 'EMA Bear Pullback';
+    fuelState = bearStretch <= 1.2 ? 'Fresh Bear Fuel' : 'Moderate Bear Fuel';
+    decisionReason = `SELL (${sellScore}/100 vs BUY ${buyScore}): Trend ${marketTrend}, EMA9<${ema21.toFixed(1)}, RSI ${rsi}, ADX ${adx}, Chop ${chopIndex}, Room +${roomFloorAtr} ATR.`;
+  } else {
+    signal = 'HOLD';
+    if (buyScore > sellScore && buyBlocked) {
+      if (rsi > 72) warnings.push(`BUY blocked: RSI Overbought (${rsi})`);
+      else if (bullExhausted) warnings.push(`BUY blocked: Extended (${bullStretch}x ATR)`);
+      else if (!liveAboveOpen) warnings.push('BUY blocked: Live price pulling back below candle open');
+      else warnings.push('BUY blocked: Resistance wall or HTF conflict');
+    } else if (sellScore > buyScore && sellBlocked) {
+      if (rsi < 28) warnings.push(`SELL blocked: RSI Oversold (${rsi})`);
+      else if (bearExhausted) warnings.push(`SELL blocked: Extended (${bearStretch}x ATR)`);
+      else if (!liveBelowOpen) warnings.push('SELL blocked: Live price bouncing above candle open');
+      else warnings.push('SELL blocked: Support floor or HTF conflict');
+    } else {
+      warnings.push(`No clear edge (BUY ${buyScore} vs SELL ${sellScore}, need >=${minConviction} & +${minMargin} lead)`);
+    }
+    decisionReason = `HOLD (${marketTrend}): ${warnings.join('; ')}.`;
+  }
+
+  const isSellBias = signal === 'SELL' || (signal === 'HOLD' && sellScore > buyScore);
+  const breakdown: Record<string, { score: number; max: number; note: string }> = {
+    trend_concordance: {
+      score: isSellBias ? sellTrend : buyTrend,
+      max: 25,
+      note: `Regime ${marketTrend}, HTF ${htfBias === 1 ? 'BULL' : htfBias === -1 ? 'BEAR' : 'NEUTRAL'}, EMA9 ${ema9.toFixed(1)} vs EMA21 ${ema21.toFixed(1)}`,
+    },
+    momentum_rsi: {
+      score: isSellBias ? sellMom : buyMom,
+      max: 20,
+      note: `RSI(14) ${rsi}, Live ${safeLive.toFixed(2)} vs Bar Open ${bar.open.toFixed(2)}`,
+    },
+    candle_price_action: {
+      score: isSellBias ? sellCandle : buyCandle,
+      max: 20,
+      note: `Body ${Math.round(bodyRatio * 100)}%, UWick ${Math.round(uWickRatio * 100)}%, LWick ${Math.round(lWickRatio * 100)}%`,
+    },
+    volatility_sr_room: {
+      score: isSellBias ? sellVolSr : buyVolSr,
+      max: 20,
+      note: `ADX ${adx}, Chop ${chopIndex}, Room ${isSellBias ? roomFloorAtr : roomCeilAtr} ATR`,
+    },
+    entry_timing: {
+      score: isSellBias ? sellTiming : buyTiming,
+      max: 15,
+      note: `Stretch ${isSellBias ? bearStretch : bullStretch}x ATR (BUY ${buyScore} vs SELL ${sellScore})`,
+    },
+  };
+
   return {
-    barIndex: Math.max(0, n - 1),
-    barTime: Math.floor(Date.now() / 1000),
+    barIndex: n - 1,
+    barTime: bar.time,
     signal,
     confidence,
-    trendDir: signal === 'BUY' ? 1 : -1,
+    trendDir: marketTrend === 'BEARISH' ? -1 : 1,
     closePrice: safeLive,
     baseline: Math.round(ema21 * 100) / 100,
-    atr: Math.round(trApprox * 100) / 100,
+    atr: Math.round(atr * 100) / 100,
     rsi,
-    chopIndex: 38,
+    chopIndex,
     fuelState,
-    stretchAtr: 0.6,
-    roomToWallAtr: 2.0,
-    bodyRatio: 0.72,
-    upperWickRatio: 0.14,
-    lowerWickRatio: 0.14,
-    isExhausted: false,
+    stretchAtr: isSellBias ? bearStretch : bullStretch,
+    roomToWallAtr: isSellBias ? roomFloorAtr : roomCeilAtr,
+    bodyRatio,
+    upperWickRatio: uWickRatio,
+    lowerWickRatio: lWickRatio,
+    isExhausted: signal === 'BUY' ? bullExhausted : signal === 'SELL' ? bearExhausted : false,
     hittingWall: false,
-    isSidewaysBox: false,
-    higherLowStaircase: signal === 'BUY',
-    lowerHighStaircase: signal === 'SELL',
+    isSidewaysBox,
+    higherLowStaircase: higherLowStair,
+    lowerHighStaircase: lowerHighStair,
     patternText,
+    marketTrend,
+    buyScore,
+    sellScore,
+    adx,
+    ema9: Math.round(ema9 * 100) / 100,
+    ema21: Math.round(ema21 * 100) / 100,
+    ema50: Math.round(ema50 * 100) / 100,
+    warnings,
+    breakdown,
+    decisionReason,
   };
 }
 
-export function evaluateFastScalpTrade(
-  sig: V12State,
+export function computeFastScalpSignal(candles1m: CandleBar[], livePrice: number, candlesHtf: CandleBar[] = []): SmartScalpSignal {
+  return computeSmartScalpSignal(candles1m, livePrice, candlesHtf);
+}
+
+export function evaluateSmartScalpTrade(
+  sig: SmartScalpSignal,
   account: any,
   candidate: AICandidateContract,
   usdInrRate: number,
   isCrypto: boolean
 ): AIBrainEvaluation {
+  if (sig.signal === 'HOLD') {
+    return {
+      decision: 'WAITING',
+      score: sig.confidence,
+      reason: sig.decisionReason,
+      warnings: sig.warnings,
+      breakdown: sig.breakdown,
+      suggestedLots: 0,
+      suggestedQuantity: 0,
+      investedInr: 0,
+      stopLoss: 0,
+      takeProfit: 0,
+      expectedProfitInr: 0,
+      maxLossInr: 0,
+      riskRewardRatio: 0,
+      marketStrengthLabel: 'WEAK',
+    };
+  }
+
   const isBull = sig.signal === 'BUY';
   const rawBudget = computeAllocatedBudget(account);
   const avail = Number(account.available_balance || 0);
@@ -547,10 +811,10 @@ export function evaluateFastScalpTrade(
   if (effectiveBudget < 500) {
     return {
       decision: 'REJECTED',
-      score: 0,
+      score: sig.confidence,
       reason: `Insufficient allocated virtual balance (₹${effectiveBudget.toFixed(0)})`,
-      warnings: ['Insufficient balance'],
-      breakdown: {},
+      warnings: [...sig.warnings, 'Insufficient balance'],
+      breakdown: sig.breakdown,
       suggestedLots: 0,
       suggestedQuantity: 0,
       investedInr: 0,
@@ -564,8 +828,6 @@ export function evaluateFastScalpTrade(
   }
 
   if (isCrypto) {
-    // Target ~₹1,00,000 margin profile (unless CUSTOM selected) with 10x intraday crypto leverage
-    // so ~$5-$6 scalp profits/losses happen rapidly (5-6 trades/min) on real Coinbase ticks!
     const marginBudgetInr = account.capital_allocation_mode === 'CUSTOM'
       ? Math.min(effectiveBudget, Number(account.custom_allocation_amount || 100_000))
       : Math.min(effectiveBudget, 100_000);
@@ -574,25 +836,44 @@ export function evaluateFastScalpTrade(
     const qty = Math.max(0.01, Math.floor((notionalUsd / candidate.ltp) * 10000) / 10000);
     const actualMarginInr = Math.round(((qty * candidate.ltp * usdInrRate) / leverage) * 100) / 100;
 
-    // Small fast TP (~0.05% => ~$5.40 on ₹1L @ 10x) & tight SL (~0.06% => ~$6.40), honoring user Settings
-    const cfgSlPct = Math.max(0.02, Number(account.stop_loss_pct || 0.06)) / 100;
-    const cfgTpPct = Math.max(0.02, Number(account.target_profit_pct || 0.05)) / 100;
+    const cfgSlPct = Math.max(0.05, Number(account.stop_loss_pct || 0.06)) / 100;
+    const cfgTpPct = Math.max(0.05, Number(account.target_profit_pct || 0.06)) / 100;
 
     const stopLoss = Math.round((isBull ? candidate.ltp * (1 - cfgSlPct) : candidate.ltp * (1 + cfgSlPct)) * 100) / 100;
     const takeProfit = Math.round((isBull ? candidate.ltp * (1 + cfgTpPct) : candidate.ltp * (1 - cfgTpPct)) * 100) / 100;
-    const maxLossInr = Math.round(qty * candidate.ltp * cfgSlPct * usdInrRate * 100) / 100;
-    const expProfitInr = Math.round(qty * candidate.ltp * cfgTpPct * usdInrRate * 100) / 100;
+    const roundTripChargesInr = 40;
+    const grossTargetInr = qty * candidate.ltp * cfgTpPct * usdInrRate;
+    const grossRiskInr = qty * candidate.ltp * cfgSlPct * usdInrRate;
+    const expProfitInr = Math.round((grossTargetInr - roundTripChargesInr) * 100) / 100;
+    const maxLossInr = Math.round((grossRiskInr + roundTripChargesInr) * 100) / 100;
     const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
 
+    if (expProfitInr < 100 || rr < 0.75) {
+      return {
+        decision: 'REJECTED',
+        score: sig.confidence,
+        reason: `Rejected ${sig.signal}: Net expected profit ₹${expProfitInr.toFixed(0)} / Risk ₹${maxLossInr.toFixed(0)} (R:R ${rr}:1) does not justify risk after charges.`,
+        warnings: [...sig.warnings, `Poor R:R (${rr}:1)`],
+        breakdown: sig.breakdown,
+        suggestedLots: 0,
+        suggestedQuantity: 0,
+        investedInr: 0,
+        stopLoss,
+        takeProfit,
+        expectedProfitInr: expProfitInr,
+        maxLossInr,
+        riskRewardRatio: rr,
+        marketStrengthLabel: 'WEAK',
+      };
+    }
+
+    const strength: 'STRONG' | 'MODERATE' | 'WEAK' = sig.confidence >= 80 ? 'STRONG' : sig.confidence >= 68 ? 'MODERATE' : 'WEAK';
     return {
       decision: 'APPROVED',
       score: sig.confidence,
-      reason: `Fast Scalp ${sig.signal} [${STRATEGY_VERSION}]: ${sig.patternText} (RSI ${sig.rsi}) @ $${candidate.ltp.toFixed(2)} | Qty ${qty} BTC (10x on ₹${actualMarginInr.toFixed(0)}) | Target $${(expProfitInr / usdInrRate).toFixed(2)} (+${(cfgTpPct * 100).toFixed(2)}%), SL $${(maxLossInr / usdInrRate).toFixed(2)} (-${(cfgSlPct * 100).toFixed(2)}%)`,
-      warnings: [],
-      breakdown: {
-        cb5cfeb_ema_rsi: { score: 50, max: 50, note: `${sig.patternText}, RSI ${sig.rsi}` },
-        scalp_geometry: { score: 40, max: 50, note: `TP ${(cfgTpPct * 100).toFixed(2)}% / SL ${(cfgSlPct * 100).toFixed(2)}%` },
-      },
+      reason: `${sig.decisionReason} | Entry $${candidate.ltp.toFixed(2)}, SL $${stopLoss}, TP $${takeProfit}, Net R:R ${rr}:1 (~$${(expProfitInr / usdInrRate).toFixed(2)} net target).`,
+      warnings: sig.warnings,
+      breakdown: sig.breakdown,
       suggestedLots: 1,
       suggestedQuantity: qty,
       investedInr: actualMarginInr,
@@ -601,11 +882,10 @@ export function evaluateFastScalpTrade(
       expectedProfitInr: expProfitInr,
       maxLossInr,
       riskRewardRatio: rr,
-      marketStrengthLabel: 'STRONG',
+      marketStrengthLabel: strength,
     };
   }
 
-  // Indian Index Options & Equities: Immediate Fast Scalp
   const tick = 0.05;
   const lotSize = Math.max(1, candidate.lotSize);
   const singleLotCost = candidate.ltp * lotSize;
@@ -613,10 +893,10 @@ export function evaluateFastScalpTrade(
   if (maxLotsAfford < 1) {
     return {
       decision: 'REJECTED',
-      score: 0,
+      score: sig.confidence,
       reason: `Insufficient balance for 1 lot of ${candidate.symbol} (₹${singleLotCost.toFixed(0)} > ₹${effectiveBudget.toFixed(0)})`,
-      warnings: ['Insufficient balance'],
-      breakdown: {},
+      warnings: [...sig.warnings, 'Insufficient balance'],
+      breakdown: sig.breakdown,
       suggestedLots: 0,
       suggestedQuantity: 0,
       investedInr: 0,
@@ -629,364 +909,46 @@ export function evaluateFastScalpTrade(
     };
   }
 
-  const targetInr = Math.max(20, Number(account.indian_min_target_inr || 200));
-  const maxLossPref = Math.max(20, Number(account.indian_max_loss_inr || 250));
+  const targetInr = Math.max(80, Number(account.indian_min_target_inr || 200));
+  const maxLossPref = Math.max(80, Number(account.indian_max_loss_inr || 250));
   const lots = Math.max(1, Math.min(maxLotsAfford, Math.floor(effectiveBudget / singleLotCost)));
   const qty = lots * lotSize;
-  const tpPts = Math.max(tick * 4, Math.round(((targetInr + 50) / qty) / tick) * tick);
-  const slPts = Math.max(tick * 4, Math.round(((maxLossPref - 30) / qty) / tick) * tick);
+  const tpPts = Math.max(tick * 6, Math.round(((targetInr + 55) / qty) / tick) * tick);
+  const slPts = Math.max(tick * 6, Math.round(((maxLossPref - 35) / qty) / tick) * tick);
 
   const isLongEntry = candidate.optionType === 'CE' || candidate.optionType === 'PE' || isBull;
   const stopLoss = Math.max(tick, Math.round((isLongEntry ? candidate.ltp - slPts : candidate.ltp + slPts) * 100) / 100);
   const takeProfit = Math.round((isLongEntry ? candidate.ltp + tpPts : Math.max(tick, candidate.ltp - tpPts)) * 100) / 100;
-  const expProfitInr = Math.round((tpPts * qty - 50) * 100) / 100;
-  const maxLossInr = Math.round((slPts * qty + 50) * 100) / 100;
+  const expProfitInr = Math.round((tpPts * qty - 55) * 100) / 100;
+  const maxLossInr = Math.round((slPts * qty + 55) * 100) / 100;
   const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
 
-  return {
-    decision: 'APPROVED',
-    score: sig.confidence,
-    reason: `Fast Scalp ${candidate.symbol} [${STRATEGY_VERSION}]: ${sig.patternText} (RSI ${sig.rsi}) @ ₹${candidate.ltp} | Target ~₹${Math.max(20, expProfitInr).toFixed(0)}, SL ~₹${maxLossInr.toFixed(0)}`,
-    warnings: [],
-    breakdown: {
-      cb5cfeb_ema_rsi: { score: 45, max: 50, note: `${sig.patternText}, RSI ${sig.rsi}` },
-      option_scalp: { score: 40, max: 50, note: `${lots} Lot(s) (${qty} Qty), TP +₹${tpPts}/unit, SL -₹${slPts}/unit` },
-    },
-    suggestedLots: lots,
-    suggestedQuantity: qty,
-    investedInr: Math.round(candidate.ltp * qty * 100) / 100,
-    stopLoss,
-    takeProfit,
-    expectedProfitInr: expProfitInr,
-    maxLossInr,
-    riskRewardRatio: rr,
-    marketStrengthLabel: 'STRONG',
-  };
-}
-
-export function evaluateWithAIBrain(
-  sig: V12State,
-  candles5m: CandleBar[],
-  candles15m: CandleBar[],
-  account: any,
-  candidate: AICandidateContract,
-  usdInrRate: number,
-  isCrypto: boolean
-): AIBrainEvaluation {
-  const warnings: string[] = [];
-  const breakdown: Record<string, { score: number; max: number; note: string }> = {};
-  const isBull = sig.signal === 'BUY';
-
-  const makeReject = (score: number, reason: string, strength: 'STRONG' | 'MODERATE' | 'WEAK' = 'WEAK'): AIBrainEvaluation => ({
-    decision: 'REJECTED',
-    score,
-    reason,
-    warnings,
-    breakdown,
-    suggestedLots: 0,
-    suggestedQuantity: 0,
-    investedInr: 0,
-    stopLoss: 0,
-    takeProfit: 0,
-    expectedProfitInr: 0,
-    maxLossInr: 0,
-    riskRewardRatio: 0,
-    marketStrengthLabel: strength,
-  });
-
-  if (sig.signal === 'HOLD') {
+  if (expProfitInr < 50 || rr < 0.7) {
     return {
-      decision: 'WAITING',
-      score: 0,
-      reason: 'Stage 1 V12 indicator is HOLD. Standing by for fresh signal.',
-      warnings: [],
-      breakdown: {},
+      decision: 'REJECTED',
+      score: sig.confidence,
+      reason: `Rejected ${candidate.symbol}: Net expected profit ₹${expProfitInr.toFixed(0)} / Risk ₹${maxLossInr.toFixed(0)} (R:R ${rr}:1) too low.`,
+      warnings: [...sig.warnings, `Poor R:R (${rr}:1)`],
+      breakdown: sig.breakdown,
       suggestedLots: 0,
       suggestedQuantity: 0,
       investedInr: 0,
-      stopLoss: 0,
-      takeProfit: 0,
-      expectedProfitInr: 0,
-      maxLossInr: 0,
-      riskRewardRatio: 0,
-      marketStrengthLabel: 'MODERATE',
-    };
-  }
-
-  const ageSec = Math.floor(Date.now() / 1000) - sig.barTime;
-  if (ageSec > 1800 && !(account as any).__isReplay) {
-    warnings.push(`Stale candle timestamp (${Math.round(ageSec / 60)}m old)`);
-    return makeReject(10, `Data is stale (${Math.round(ageSec / 60)}m old). AI refuses to trade stale prices.`);
-  }
-
-  // Factor A (Max 25 pts): Original v1 Macro EMA 50/200 Concordance + 15m HTF + ADX
-  const closes5 = candles5m.map((c) => c.close);
-  const ema50Arr = calcEma(closes5, 50);
-  const ema200Arr = calcEma(closes5, 200);
-  const ema50 = ema50Arr[ema50Arr.length - 1] ?? sig.closePrice;
-  const ema200 = ema200Arr[ema200Arr.length - 1] ?? sig.closePrice;
-  const above200 = sig.closePrice > ema200;
-  const emaAligned = isBull ? ema50 > ema200 : ema50 < ema200;
-  const macroBullOk = isBull ? (above200 && emaAligned) : (!above200 && emaAligned);
-  const macroPartialOk = isBull ? (above200 || emaAligned) : (!above200 || emaAligned);
-
-  const adx5 = calcAdx(candles5m, 14);
-  let adx15 = 22;
-  let aligned15 = true;
-  let mtfNote = '15m neutral';
-  if (candles15m.length >= 25) {
-    const v12_15m = computeV12Engine(candles15m);
-    adx15 = calcAdx(candles15m, 14);
-    const last15 = v12_15m[v12_15m.length - 1];
-    if (last15) {
-      aligned15 = isBull ? last15.trendDir === 1 : last15.trendDir === -1;
-      mtfNote = aligned15
-        ? `15m aligned (${last15.trendDir === 1 ? 'BULL' : 'BEAR'}, ADX15 ${adx15})`
-        : `Counter-trend vs 15m (${last15.trendDir === 1 ? 'BULL' : 'BEAR'}, ADX15 ${adx15})`;
-      if (!aligned15) warnings.push(mtfNote);
-    }
-  }
-
-  let trendScore = macroBullOk ? 15 : macroPartialOk ? 8 : 2;
-  if (!macroPartialOk) warnings.push(`${sig.signal} against macro EMA50/200`);
-  if (adx5 >= 25) trendScore += 10;
-  else if (adx5 >= 18) trendScore += 6;
-  else {
-    trendScore += 2;
-    warnings.push(`Weak trend strength (ADX5 ${adx5} < 18)`);
-  }
-  breakdown['trend_concordance'] = {
-    score: trendScore,
-    max: 25,
-    note: `${mtfNote}; EMA200 ${above200 ? 'above' : 'below'}, ADX5 ${adx5}`,
-  };
-
-  // Factor B (Max 20 pts): Momentum, RSI & Candle Structure
-  let momScore = 8;
-  const oppWick = isBull ? sig.upperWickRatio : sig.lowerWickRatio;
-  if (isBull) {
-    if (sig.rsi >= 50 && sig.rsi <= 65) momScore = 12;
-    else if (sig.rsi > 65 && sig.rsi <= 72) momScore = 8;
-    else if (sig.rsi > 74) { momScore = 2; warnings.push(`RSI Overbought (${sig.rsi})`); }
-    else momScore = 5;
-  } else {
-    if (sig.rsi >= 35 && sig.rsi <= 50) momScore = 12;
-    else if (sig.rsi >= 28 && sig.rsi < 35) momScore = 8;
-    else if (sig.rsi < 26) { momScore = 2; warnings.push(`RSI Oversold (${sig.rsi})`); }
-    else momScore = 5;
-  }
-  if (sig.bodyRatio >= 0.50 && oppWick <= 0.25) momScore += 8;
-  else if (sig.bodyRatio >= 0.38 && oppWick <= 0.35) momScore += 5;
-  else {
-    momScore += 1;
-    if (oppWick > 0.35) warnings.push(`Rejection wick (${Math.round(oppWick * 100)}%)`);
-    if (sig.bodyRatio < 0.38) warnings.push(`Weak body (${Math.round(sig.bodyRatio * 100)}%)`);
-  }
-  breakdown['momentum_candle'] = {
-    score: momScore,
-    max: 20,
-    note: `RSI ${sig.rsi}, Body ${Math.round(sig.bodyRatio * 100)}%, OppWick ${Math.round(oppWick * 100)}% (${sig.patternText})`,
-  };
-
-  // Factor C (Max 20 pts): Volatility Regime, Chop Index & Structure Walls
-  let volScore = sig.chopIndex < 50 ? 12 : sig.chopIndex <= 61.8 ? 8 : 2;
-  if (sig.chopIndex > 60) warnings.push(`Choppy market (Chop ${sig.chopIndex})`);
-  if (sig.roomToWallAtr >= 1.2 || (isBull ? sig.higherLowStaircase : sig.lowerHighStaircase)) volScore += 8;
-  else if (!sig.hittingWall) volScore += 4;
-  if (sig.isExhausted) {
-    volScore = Math.round(volScore * 0.3);
-    warnings.push(`Climax exhaustion (${sig.stretchAtr}x ATR)`);
-  }
-  if (sig.hittingWall) {
-    volScore = Math.round(volScore * 0.4);
-    warnings.push(`Firing into 15-bar S/R wall (${sig.roomToWallAtr} ATR)`);
-  }
-  breakdown['volatility_structure'] = {
-    score: volScore,
-    max: 20,
-    note: `Chop ${sig.chopIndex}, Room ${sig.roomToWallAtr} ATR`,
-  };
-
-  // Factor D (Max 15 pts): Volume Confirmation & Option Liquidity
-  const vols5 = candles5m.map((c) => Number(c.volume || 0));
-  const recentVols = vols5.slice(-21, -1);
-  const avgVol20 = recentVols.length > 0 ? recentVols.reduce((a, b) => a + b, 0) / recentVols.length : 0;
-  const curVol = vols5[vols5.length - 1] || 0;
-  const volRatio = avgVol20 > 0 ? curVol / avgVol20 : 1.0;
-
-  let liqScore = volRatio >= 1.15 ? 8 : volRatio >= 0.8 ? 5 : 2;
-  if (avgVol20 > 0 && volRatio < 0.8) warnings.push(`Low volume (${volRatio.toFixed(2)}x avg)`);
-
-  let liqNote = `Vol ${volRatio.toFixed(2)}x SMA20`;
-  if (!isCrypto && candidate.optionType !== 'SPOT') {
-    if (candidate.ltp <= 1.0) {
-      liqScore = 0;
-      warnings.push('Contract price too low / invalid LTP');
-    } else if (candidate.spreadPct > 0.05) {
-      liqScore = 1;
-      warnings.push(`Wide bid-ask spread (${(candidate.spreadPct * 100).toFixed(1)}%)`);
-    } else if (candidate.oi <= 0 && candidate.volume <= 0 && candidate.optionType !== 'EQ') {
-      liqScore = 1;
-      warnings.push('Zero OI and Zero Volume on contract');
-    } else {
-      liqScore += 7;
-      liqNote = `Vol ${volRatio.toFixed(2)}x; OI ${candidate.oi.toLocaleString()}, Spread ${(candidate.spreadPct * 100).toFixed(2)}%`;
-    }
-  } else {
-    liqScore += 7;
-  }
-  breakdown['volume_liquidity'] = { score: liqScore, max: 15, note: liqNote };
-
-  // Factor E (Max 20 pts): Stage 1 V12 Confidence Inheritance
-  const stage1Score = Math.round((sig.confidence / 100) * 20);
-  breakdown['stage1_v12'] = {
-    score: stage1Score,
-    max: 20,
-    note: `V12 Conf ${sig.confidence}% (${sig.fuelState})`,
-  };
-
-  const totalScore = Math.round(trendScore + momScore + volScore + liqScore + stage1Score);
-  const strengthLabel: 'STRONG' | 'MODERATE' | 'WEAK' =
-    totalScore >= 82 && sig.bodyRatio >= 0.5 && sig.chopIndex < 52 ? 'STRONG' : totalScore >= 70 ? 'MODERATE' : 'WEAK';
-
-  // Hard Quality Gates: prevent the counter-trend & low-ADX losses seen in live logs
-  const hardCounterTrend = !aligned15 && (adx15 >= 18 || !macroPartialOk);
-  const hardDeadChop = adx5 < 17 || sig.chopIndex > 60.5 || sig.isSidewaysBox;
-  if (hardCounterTrend) warnings.push('Blocked counter-trend entry against 15m/EMA200');
-  if (hardDeadChop) warnings.push(`Blocked choppy/weak regime (ADX5 ${adx5}, Chop ${sig.chopIndex})`);
-
-  if (
-    sig.isExhausted ||
-    sig.hittingWall ||
-    hardCounterTrend ||
-    hardDeadChop ||
-    totalScore < 65 ||
-    liqScore <= 3
-  ) {
-    return makeReject(
-      totalScore,
-      `AI Rejected ${sig.signal} (Score ${totalScore}/100): ${warnings.join('; ') || 'Setup below 65/100 conviction threshold'}.`,
-      strengthLabel
-    );
-  }
-
-  const budgetInr = computeAllocatedBudget(account);
-  if (budgetInr < 500) {
-    return makeReject(totalScore, `Insufficient available virtual balance/allocation (₹${budgetInr.toFixed(0)})`, strengthLabel);
-  }
-
-  const totalEquity = Number(account.available_balance || 0) + Number(account.invested_amount || 0);
-  const maxRiskByPct = totalEquity * (Number(account.risk_per_trade_pct || 1.0) / 100);
-
-  if (isCrypto) {
-    const cfgSlPct = Math.max(0.20, Number(account.stop_loss_pct || 0.20)) / 100;
-    const cfgTpPct = Math.max(0.40, Number(account.target_profit_pct || 0.40)) / 100;
-    const atrSlPct = (sig.atr * 0.65) / Math.max(1, sig.closePrice);
-    const atrTpPct = (sig.atr * 1.30) / Math.max(1, sig.closePrice);
-    const effSlPct = Math.max(cfgSlPct, Math.min(0.008, atrSlPct));
-    const effTpPct = Math.max(cfgTpPct, effSlPct * 1.8, atrTpPct);
-
-    const maxAllocBudgetInr = Math.min(budgetInr, totalEquity > 200000 ? 50000 : budgetInr);
-    const budgetUsd = maxAllocBudgetInr / usdInrRate;
-    const maxQtyByAlloc = budgetUsd / candidate.ltp;
-    const maxRiskUsd = maxRiskByPct / usdInrRate;
-    const maxQtyByRisk = maxRiskUsd / (candidate.ltp * effSlPct);
-    const qty = Math.floor(Math.min(maxQtyByAlloc, maxQtyByRisk) * 10000) / 10000;
-
-    if (qty < 0.0005) {
-      return makeReject(totalScore, 'Allocated capital or risk limit too small for minimum BTC lot (0.0005 BTC).', strengthLabel);
-    }
-
-    const investedInr = Math.round(qty * candidate.ltp * usdInrRate * 100) / 100;
-    const stopLoss = Math.round((isBull ? candidate.ltp * (1 - effSlPct) : candidate.ltp * (1 + effSlPct)) * 100) / 100;
-    const takeProfit = Math.round((isBull ? candidate.ltp * (1 + effTpPct) : candidate.ltp * (1 - effTpPct)) * 100) / 100;
-    const maxLossInr = Math.round(qty * candidate.ltp * effSlPct * usdInrRate * 100) / 100;
-    const expProfitInr = Math.round(qty * candidate.ltp * effTpPct * usdInrRate * 100) / 100;
-    const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
-
-    return {
-      decision: 'APPROVED',
-      score: totalScore,
-      reason: `AI Approved BTC ${sig.signal} [${STRATEGY_VERSION}] (Score ${totalScore}/100, ${strengthLabel}): ${mtfNote}; ADX5 ${adx5}; Vol ${volRatio.toFixed(2)}x; R:R ${rr}:1 (SL ~${(effSlPct * 100).toFixed(2)}%, TP ~${(effTpPct * 100).toFixed(2)}%).`,
-      warnings,
-      breakdown,
-      suggestedLots: 1,
-      suggestedQuantity: qty,
-      investedInr,
       stopLoss,
       takeProfit,
       expectedProfitInr: expProfitInr,
       maxLossInr,
       riskRewardRatio: rr,
-      marketStrengthLabel: strengthLabel,
+      marketStrengthLabel: 'WEAK',
     };
   }
 
-  const tick = 0.05;
-  const lotSize = Math.max(1, candidate.lotSize);
-  const singleLotCost = candidate.ltp * lotSize;
-  const maxLotsAfford = Math.floor(budgetInr / singleLotCost);
-  if (maxLotsAfford < 1) {
-    return makeReject(
-      totalScore,
-      `1 lot of ${candidate.symbol} (${lotSize} qty × ₹${candidate.ltp} = ₹${singleLotCost.toFixed(0)}) exceeds selected allocation ₹${budgetInr.toFixed(0)}.`,
-      strengthLabel
-    );
-  }
-
-  const delta = Math.max(0.25, Math.abs(candidate.approxDelta || 0.5));
-  const optAtr = Math.max(2.0, sig.atr * delta);
-  const minSafeSlPts = Math.max(tick * 8, optAtr * 0.40);
-  const naturalSlPts = Math.max(minSafeSlPts, optAtr * 0.50);
-
-  const configuredMaxLoss = Number(account.indian_max_loss_inr || 250);
-  const maxAllowedLossInr = Math.min(configuredMaxLoss, Math.max(configuredMaxLoss * 0.7, maxRiskByPct));
-
-  let lots = Math.min(maxLotsAfford, Math.max(1, Math.floor(maxAllowedLossInr / (naturalSlPts * lotSize))));
-  const minLossForOneLot = minSafeSlPts * lotSize + 55;
-  if (minLossForOneLot > maxAllowedLossInr * 1.5) {
-    warnings.push(`Minimum structural SL for 1 lot (₹${minLossForOneLot.toFixed(0)}) exceeds max loss limit ₹${maxAllowedLossInr.toFixed(0)}`);
-    return makeReject(totalScore, `AI Skipped: ${warnings[warnings.length - 1]}. Protecting loss ceiling.`, strengthLabel);
-  }
-
-  const isLongEntry = candidate.optionType === 'CE' || candidate.optionType === 'PE' || isBull;
-  lots = Math.max(1, Math.min(maxLotsAfford, lots));
-  const qty = lots * lotSize;
-  const slPts = Math.max(minSafeSlPts, Math.min(naturalSlPts, Math.max(1, maxAllowedLossInr - 50) / qty));
-  const roundedSlPts = Math.round(slPts / tick) * tick;
-  const stopLoss = Math.max(tick, Math.round((isLongEntry ? candidate.ltp - roundedSlPts : candidate.ltp + roundedSlPts) * 100) / 100);
-
-  const minTargetPref = Number(account.indian_min_target_inr || 200);
-  const rawDesiredTargetInr =
-    strengthLabel === 'STRONG'
-      ? Math.min(800, Math.max(minTargetPref + 100, 350))
-      : Math.min(500, Math.max(180, minTargetPref));
-
-  const structuralRoomPts = Math.max(optAtr * 0.85, Math.max(0.5, sig.roomToWallAtr) * optAtr * 0.4);
-  const targetPtsFromPref = (rawDesiredTargetInr + 55) / qty;
-  const tpPts = Math.min(structuralRoomPts, Math.max(roundedSlPts * 1.5, targetPtsFromPref));
-  const roundedTpPts = Math.round(tpPts / tick) * tick;
-  const takeProfit = Math.round((isLongEntry ? candidate.ltp + roundedTpPts : Math.max(tick, candidate.ltp - roundedTpPts)) * 100) / 100;
-
-  const estCharges = 55;
-  const maxLossInr = Math.round((roundedSlPts * qty + estCharges) * 100) / 100;
-  const expProfitInr = Math.round((roundedTpPts * qty - estCharges) * 100) / 100;
-  const rr = Math.round((expProfitInr / Math.max(1, maxLossInr)) * 100) / 100;
-
-  if (expProfitInr < 100 || rr < 1.25) {
-    return makeReject(
-      totalScore,
-      `AI Skipped: Net target ₹${expProfitInr.toFixed(0)} / Risk ₹${maxLossInr.toFixed(0)} (R:R ${rr}:1) insufficient for structural room (${sig.roomToWallAtr} ATR).`,
-      strengthLabel
-    );
-  }
-
+  const strength: 'STRONG' | 'MODERATE' | 'WEAK' = sig.confidence >= 80 ? 'STRONG' : sig.confidence >= 68 ? 'MODERATE' : 'WEAK';
   return {
     decision: 'APPROVED',
-    score: totalScore,
-    reason: `AI Approved ${candidate.symbol} [${STRATEGY_VERSION}] (${strengthLabel}, Score ${totalScore}/100): Target ~₹${expProfitInr.toFixed(0)}, Max Risk ~₹${maxLossInr.toFixed(0)} (R:R ${rr}:1). ${mtfNote}.`,
-    warnings,
-    breakdown,
+    score: sig.confidence,
+    reason: `${sig.decisionReason} | Contract ${candidate.symbol} @ ₹${candidate.ltp}, SL ₹${stopLoss}, TP ₹${takeProfit}, R:R ${rr}:1.`,
+    warnings: sig.warnings,
+    breakdown: sig.breakdown,
     suggestedLots: lots,
     suggestedQuantity: qty,
     investedInr: Math.round(candidate.ltp * qty * 100) / 100,
@@ -995,6 +957,16 @@ export function evaluateWithAIBrain(
     expectedProfitInr: expProfitInr,
     maxLossInr,
     riskRewardRatio: rr,
-    marketStrengthLabel: strengthLabel,
+    marketStrengthLabel: strength,
   };
+}
+
+export function evaluateFastScalpTrade(
+  sig: SmartScalpSignal,
+  account: any,
+  candidate: AICandidateContract,
+  usdInrRate: number,
+  isCrypto: boolean
+): AIBrainEvaluation {
+  return evaluateSmartScalpTrade(sig, account, candidate, usdInrRate, isCrypto);
 }

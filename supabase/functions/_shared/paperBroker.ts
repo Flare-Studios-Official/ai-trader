@@ -13,7 +13,6 @@ export function calcIndianFnOCharges(turnover: number, isBuy: boolean): number {
 }
 
 export function calcCryptoFee(_turnoverInr: number): number {
-  // Flat ₹20 paper brokerage per order (matching cb5cfeb fast-scalp fee structure)
   return 20.0;
 }
 
@@ -129,11 +128,6 @@ export async function openPaperPosition(
   isCrypto: boolean,
   dataSource: string
 ): Promise<{ ok: true; positionId: string } | { ok: false; error: string }> {
-  const isLongContract =
-    candidate.optionType === "CE" || candidate.optionType === "PE"
-      ? true
-      : v12Sig.signal === "BUY";
-  // Exact real-time market fill price so buy/sell prices always match the live chart
   const fillPrice = Math.round(candidate.ltp * 100) / 100;
 
   const side = isCrypto
@@ -248,7 +242,6 @@ export async function closePaperPosition(
 ): Promise<{ realizedPnlInr: number }> {
   const isCrypto = pos.asset_type === "CRYPTO_SPOT" || pos.symbol.includes("BTC");
   const isLongContract = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
-  // Exact real-time market exit price matching live tick
   const filledExit = Math.round(marketExitPrice * 100) / 100;
 
   const qty = Number(pos.quantity);
@@ -308,10 +301,16 @@ export async function closePaperPosition(
     currency: pos.currency || "INR",
   });
 
-  // Immediate re-entry ready (no 5-minute lockout, matching cb5cfeb high-frequency brain)
+  const isStopLoss = exitReason.toLowerCase().includes("stop-loss");
+  const cooldownMs = isStopLoss ? 20_000 : 14_000;
   await supabase.from("system_kv").upsert({
     key: `cooldown:${pos.underlying}`,
-    value: { until_ms: Date.now() + 1000, closed_at: nowIso },
+    value: {
+      until_ms: Date.now() + cooldownMs,
+      closed_at: nowIso,
+      last_reason: exitReason,
+      last_pnl: netRealizedInr,
+    },
     updated_at: nowIso,
   });
 

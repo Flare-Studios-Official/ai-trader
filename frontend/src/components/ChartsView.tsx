@@ -143,6 +143,11 @@ export const ChartsView: React.FC<ChartsViewProps> = ({
     return (replaySession.trades_json || []).filter((t) => t.entryTime <= currentReplayBar.time);
   }, [replaySession, currentReplayBar]);
 
+  const revealedSignals = useMemo(() => {
+    if (!replaySession || !currentReplayBar) return [];
+    return (replaySession.signals_json || []).filter((s) => s.barTime <= currentReplayBar.time);
+  }, [replaySession, currentReplayBar]);
+
   const loadCandles = useCallback(
     async (silent = false) => {
       if (!activeTab || isPreviousMarketMode) return;
@@ -272,6 +277,12 @@ export const ChartsView: React.FC<ChartsViewProps> = ({
                 <option value="BANKEX">BSE BANKEX (Options)</option>
                 <option value="FINNIFTY">FIN NIFTY (Options)</option>
                 <option value="MIDCPNIFTY">MIDCP NIFTY (Options)</option>
+                <option value="RELIANCE-EQ">RELIANCE (NSE Equity)</option>
+                <option value="HDFCBANK-EQ">HDFC BANK (NSE Equity)</option>
+                <option value="TCS-EQ">TCS (NSE Equity)</option>
+                <option value="INFY-EQ">INFOSYS (NSE Equity)</option>
+                <option value="ICICIBANK-EQ">ICICI BANK (NSE Equity)</option>
+                <option value="SBIN-EQ">SBI (NSE Equity)</option>
                 <option value="BITCOIN">BITCOIN (BTC/USDT Spot)</option>
               </select>
             </div>
@@ -383,7 +394,23 @@ export const ChartsView: React.FC<ChartsViewProps> = ({
           loading={replayLoading}
         />
 
-        {replaySession && (
+        {replaySession && (() => {
+          const allTr = replaySession.trades_json || [];
+          const winTr = allTr.filter((t) => t.netPnlInr > 0);
+          const lossTr = allTr.filter((t) => t.netPnlInr <= 0);
+          const avgWin = winTr.length ? winTr.reduce((s, t) => s + t.netPnlInr, 0) / winTr.length : 0;
+          const avgLoss = lossTr.length ? lossTr.reduce((s, t) => s + t.netPnlInr, 0) / lossTr.length : 0;
+          let maxConsecLoss = 0, curConsec = 0;
+          for (const t of allTr) {
+            if (t.netPnlInr <= 0) { curConsec++; maxConsecLoss = Math.max(maxConsecLoss, curConsec); }
+            else curConsec = 0;
+          }
+          const allSigs = replaySession.signals_json || [];
+          const buyCnt = allSigs.filter((s) => s.signal === 'BUY').length;
+          const sellCnt = allSigs.filter((s) => s.signal === 'SELL').length;
+          const holdCnt = allSigs.filter((s) => s.signal === 'HOLD').length;
+
+          return (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-card p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-bold text-slate-900">
@@ -394,31 +421,38 @@ export const ChartsView: React.FC<ChartsViewProps> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                <div className="text-[10px] font-bold text-slate-500 uppercase">Net P&amp;L</div>
+                <div className="text-[10px] font-bold text-slate-500 uppercase">Net P&amp;L (After Chg)</div>
                 <div className={`text-sm font-bold mt-0.5 tabular-nums ${replaySession.net_pnl >= 0 ? 'text-[#0B9D58]' : 'text-[#E53935]'}`}>
                   {formatInr(replaySession.net_pnl)}
                 </div>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                <div className="text-[10px] font-bold text-slate-500 uppercase">Total Trades</div>
+                <div className="text-[10px] font-bold text-slate-500 uppercase">Trades / Win Rate</div>
                 <div className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums">
-                  {replaySession.total_trades} ({replaySession.wins}W / {replaySession.losses}L)
+                  {replaySession.total_trades} ({replaySession.win_rate}%)
                 </div>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                <div className="text-[10px] font-bold text-slate-500 uppercase">Win Rate</div>
-                <div className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums">{replaySession.win_rate}%</div>
+                <div className="text-[10px] font-bold text-slate-500 uppercase">Avg Win / Avg Loss</div>
+                <div className="text-xs font-bold text-slate-900 mt-0.5 tabular-nums">
+                  <span className="text-[#0B9D58]">{formatInr(avgWin)}</span> / <span className="text-[#E53935]">{formatInr(avgLoss)}</span>
+                </div>
               </div>
               <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                <div className="text-[10px] font-bold text-slate-500 uppercase">Profit Factor</div>
-                <div className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums">{replaySession.profit_factor}</div>
+                <div className="text-[10px] font-bold text-slate-500 uppercase">PF • Max DD • Consec L</div>
+                <div className="text-xs font-bold text-slate-900 mt-0.5 tabular-nums">
+                  {replaySession.profit_factor} • {formatInr(replaySession.max_drawdown)} • {maxConsecLoss}L
+                </div>
               </div>
-              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-100">
-                <div className="text-[10px] font-bold text-slate-500 uppercase">Max Drawdown</div>
-                <div className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums">{formatInr(replaySession.max_drawdown)}</div>
-              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold">
+              <span className="text-slate-500">AI Decision Distribution:</span>
+              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700">BUY: {buyCnt}</span>
+              <span className="px-2 py-0.5 rounded-full bg-red-50 text-red-700">SELL: {sellCnt}</span>
+              <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700">HOLD: {holdCnt}</span>
             </div>
 
             {revealedTrades.length === 0 ? (
@@ -449,8 +483,36 @@ export const ChartsView: React.FC<ChartsViewProps> = ({
                 ))}
               </div>
             )}
+
+            {revealedSignals.length > 0 && (
+              <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-700 uppercase">
+                  Chronological AI Decisions ({revealedSignals.length})
+                </div>
+                <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                  {[...revealedSignals].reverse().slice(0, 30).map((s, i) => (
+                    <div key={i} className="p-2 rounded-lg border border-slate-100 bg-slate-50 text-[11px] flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap font-bold">
+                          <span className={
+                            s.signal === 'BUY' ? 'text-emerald-700' : s.signal === 'SELL' ? 'text-red-700' : 'text-amber-700'
+                          }>{s.signal}</span>
+                          <span className="text-slate-500">({s.decision} • {s.score}/100)</span>
+                          {s.trend && <span className="text-slate-500">• {s.trend}</span>}
+                        </div>
+                        <p className="text-slate-600 truncate">{s.reason}</p>
+                      </div>
+                      <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
+                        {formatIstDateTime(new Date(s.barTime * 1000).toISOString())}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {replayHistory.length > 0 && (
           <div className="bg-white rounded-2xl border border-slate-200 shadow-card p-4 space-y-2">

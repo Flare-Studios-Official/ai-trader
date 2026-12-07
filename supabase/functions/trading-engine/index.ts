@@ -20,10 +20,8 @@ import {
 import {
   AICandidateContract,
   computeAllocatedBudget,
-  computeFastScalpSignal,
-  computeV12Engine,
-  evaluateFastScalpTrade,
-  evaluateWithAIBrain,
+  computeSmartScalpSignal,
+  evaluateSmartScalpTrade,
   STRATEGY_VERSION,
 } from "../_shared/quantEngine.ts";
 import { closePaperPosition, openPaperPosition, selectRealOptionCandidate } from "../_shared/paperBroker.ts";
@@ -478,6 +476,7 @@ Deno.serve(async (req: Request) => {
 
       const openCount = (currentOpen || []).length;
       const hasOpenForSelected = (currentOpen || []).some((p: any) => p.underlying === selected);
+      const maxDailyLoss = Math.abs(Number(account.max_daily_loss_amount || 0));
 
       if (!sessionCanEnter) {
         workerStatus = isCryptoSelected ? "WAITING_SESSION" : "NO_NEW_ENTRIES_NEAR_CLOSE";
@@ -485,7 +484,7 @@ Deno.serve(async (req: Request) => {
         workerStatus = `MANAGING_OPEN_${selected}`;
       } else if (openCount >= Number(account.max_open_positions || 2)) {
         workerStatus = "MAX_OPEN_POSITIONS_REACHED";
-      } else if (Number(account.today_trades_count || 0) >= Number(account.max_trades_per_day || 5000)) {
+      } else if (Number(account.today_trades_count || 0) >= Number(account.max_trades_per_day || 10)) {
         workerStatus = "MAX_DAILY_TRADES_REACHED";
       } else if (
         Number(account.daily_profit_target || 0) > 0 &&
@@ -508,6 +507,7 @@ Deno.serve(async (req: Request) => {
           workerStatus = `COOLDOWN_${selected}`;
         } else {
           let res1m: { ok: true; candles: any[]; source?: string } | { ok: false; error: string };
+          let res5m: { ok: true; candles: any[]; source?: string } | { ok: false; error: string } = { ok: false, error: "skip" };
           let instExch = "CRYPTO";
           let instTok = "BTCUSDT";
           let lotSz = 1;
@@ -515,13 +515,19 @@ Deno.serve(async (req: Request) => {
           let liveSpotPx = 0;
 
           if (isCryptoSelected) {
-            res1m = await fetchBitcoinCandles("1m", 60);
+            [res1m, res5m] = await Promise.all([
+              fetchBitcoinCandles("1m", 80),
+              fetchBitcoinCandles("5m", 60),
+            ]);
             liveSpotPx = Number(quotesRes.btcPrice || 0);
           } else if (CORE_INDICES[selected]) {
             const spec = CORE_INDICES[selected];
             instExch = spec.exchange;
             instTok = spec.token;
-            res1m = await fetchAngelCandles(supabase, instExch, instTok, "1m", 5_000);
+            [res1m, res5m] = await Promise.all([
+              fetchAngelCandles(supabase, instExch, instTok, "1m", 5_000),
+              fetchAngelCandles(supabase, instExch, instTok, "5m", 20_000),
+            ]);
             liveSpotPx = Number(quotesRes.quoteBySymbol.get(selected)?.ltp || 0);
           } else {
             const { data: eqRow } = await supabase
@@ -537,17 +543,35 @@ Deno.serve(async (req: Request) => {
               instExch = String(eqRow.exch_seg);
               instTok = String(eqRow.token);
               lotSz = Number(eqRow.lotsize || 1);
-              res1m = await fetchAngelCandles(supabase, instExch, instTok, "1m", 5_000);
+              [res1m, res5m] = await Promise.all([
+                fetchAngelCandles(supabase, instExch, instTok, "1m", 5_000),
+                fetchAngelCandles(supabase, instExch, instTok, "5m", 20_000),
+              ]);
               liveSpotPx = Number(quotesRes.quoteBySymbol.get(selected)?.ltp || 0);
             }
           }
 
-          if (!res1m.ok && liveSpotPx <= 0) {
-            workerStatus = `DATA_UNAVAILABLE: ${!res1m.ok ? res1m.error : "Live price missing"}`;
+          const dataSrcLabel = isCryptoSelected ? quotesRes.btcSource : "Angel One SmartAPI";
+          const candles1m = res1m.ok ? res1m.candles : [];
+          const candles5m = res5m.ok ? res5m.candles : [];
+          const lastBarAgeSec = candles1m.length > 0 ? Math.floor(Date.now() / 1000) - candles1m[candles1m.length - 1].time : 9999;
+
+          if (!res1m.ok || liveSpotPx <= 0 || lastBarAgeSec > 300) {
+            workerStatus = `DATA_UNAVAILABLE: ${!res1m.ok ? res1m.error : liveSpotPx <= 0 ? "Live price missing" : `Stale 1m candle (${lastBarAgeSec}s old)`}`;
           } else {
-            const candles1m = res1m.ok ? res1m.candles : [];
-            const latestSig = computeFastScalpSignal(candles1m, liveSpotPx);
+            const latestSig = computeSmartScalpSignal(candles1m, liveSpotPx, candles5m);
             const sigTsIso = new Date().toISOString();
+
+            const { data: prevScanRow } = await supabase
+              .from("system_kv")
+              .select("value")
+              .eq("key", "live_scan_state")
+              .maybeSingle();
+            const prevScanVal = prevScanRow?.value as any;
+            const prevSignalLoggedAt = prevScanVal?.last_signal_log_ms ? Number(prevScanVal.last_signal_log_ms) : 0;
+            const shouldLogHoldOrReject =
+              latestSig.signal !== prevScanVal?.signal ||
+              Date.now() - prevSignalLoggedAt >= 15_000;
 
             await supabase.from("system_kv").upsert({
               key: "live_scan_state",
@@ -556,148 +580,257 @@ Deno.serve(async (req: Request) => {
                 timeframe: "1m",
                 barTime: latestSig.barTime,
                 trendDir: latestSig.trendDir,
+                marketTrend: latestSig.marketTrend,
                 signal: latestSig.signal,
+                buyScore: latestSig.buyScore,
+                sellScore: latestSig.sellScore,
                 rsi: latestSig.rsi,
                 chopIndex: latestSig.chopIndex,
+                adx: latestSig.adx,
                 atr: latestSig.atr,
                 fuelState: latestSig.fuelState,
                 closePrice: latestSig.closePrice,
+                decisionReason: latestSig.decisionReason,
                 waitingFreshAfterActivation: false,
+                last_signal_log_ms: shouldLogHoldOrReject ? Date.now() : prevSignalLoggedAt,
                 updated_at: sigTsIso,
               },
               updated_at: sigTsIso,
             });
 
-            const budgetInr = computeAllocatedBudget(account);
-            let candRes: { ok: true; candidate: AICandidateContract } | { ok: false; reason: string };
-
-            if (isCryptoSelected) {
-              if (!quotesRes.btcPrice || quotesRes.btcPrice <= 0) {
-                candRes = { ok: false, reason: "Live Bitcoin quote unavailable" };
-              } else {
-                candRes = {
-                  ok: true,
-                  candidate: {
-                    symbol: "BITCOIN",
-                    token: "BTCUSDT",
-                    exchange: "CRYPTO",
-                    optionType: "SPOT",
-                    strikePrice: 0,
-                    expiryDate: "",
-                    lotSize: 1,
-                    ltp: quotesRes.btcPrice,
-                    volume: 0,
-                    oi: 0,
-                    spreadPct: 0.0001,
-                    approxDelta: 1.0,
+            if (latestSig.signal === "HOLD") {
+              workerStatus = `HOLD_${selected} (${latestSig.marketTrend}, BUY ${latestSig.buyScore} / SELL ${latestSig.sellScore})`;
+              if (shouldLogHoldOrReject) {
+                await supabase.from("ai_signals").insert({
+                  account_id: account.id,
+                  symbol: selected,
+                  underlying: selected,
+                  timeframe: "1m",
+                  bar_timestamp: sigTsIso,
+                  stage1_signal: "HOLD",
+                  stage1_confidence: latestSig.confidence,
+                  close_price: latestSig.closePrice,
+                  baseline: latestSig.baseline,
+                  fuel_state: latestSig.fuelState,
+                  rsi: latestSig.rsi,
+                  chop_index: latestSig.chopIndex,
+                  adx: latestSig.adx,
+                  ai_decision: "WAITING",
+                  ai_score: latestSig.confidence,
+                  ai_reason: latestSig.decisionReason,
+                  ai_breakdown: {
+                    ...latestSig.breakdown,
+                    marketTrend: latestSig.marketTrend,
+                    buyScore: latestSig.buyScore,
+                    sellScore: latestSig.sellScore,
+                    warnings: latestSig.warnings,
                   },
-                };
-              }
-            } else if (isEqStock) {
-              const q = quotesRes.quoteBySymbol.get(selected);
-              if (!q || q.ltp <= 0) {
-                candRes = { ok: false, reason: `Live Angel One quote unavailable for ${selected}` };
-              } else {
-                candRes = {
-                  ok: true,
-                  candidate: {
-                    symbol: selected,
-                    token: instTok,
-                    exchange: instExch,
-                    optionType: "EQ",
-                    strikePrice: 0,
-                    expiryDate: "",
-                    lotSize: lotSz,
-                    ltp: q.ltp,
-                    volume: q.tradeVolume || 0,
-                    oi: 0,
-                    spreadPct: 0.0005,
-                    approxDelta: 1.0,
-                  },
-                };
+                  risk_status: "NO_SETUP",
+                  risk_reason: latestSig.warnings.join("; ") || "Waiting for high-conviction setup",
+                  executed: false,
+                  position_id: null,
+                  data_source: dataSrcLabel,
+                  strategy_version: STRATEGY_VERSION,
+                  created_at: sigTsIso,
+                });
               }
             } else {
-              candRes = await selectRealOptionCandidate(
-                supabase,
-                selected,
-                latestSig.closePrice,
-                latestSig.signal === "BUY",
-                budgetInr,
-                todayIst,
-                istMinutes
-              );
-            }
+              const { data: dupRow } = await supabase
+                .from("system_kv")
+                .select("value")
+                .eq("key", `last_trade_signal:${selected}`)
+                .maybeSingle();
+              const lastTraded = dupRow?.value as { signal?: string; barTime?: number; atMs?: number } | undefined;
+              const isDuplicateBarSignal =
+                lastTraded &&
+                lastTraded.signal === latestSig.signal &&
+                lastTraded.barTime === latestSig.barTime;
 
-            if (!candRes.ok) {
-              await supabase.from("ai_signals").upsert({
-                account_id: account.id,
-                symbol: selected,
-                exchange: instExch,
-                timeframe: "1m",
-                bar_timestamp: sigTsIso,
-                v12_signal: latestSig.signal,
-                v12_confidence: latestSig.confidence,
-                spot_price: latestSig.closePrice,
-                ai_decision: "REJECTED",
-                ai_score: 0,
-                ai_reason: candRes.reason,
-                strategy_version: STRATEGY_VERSION,
-                created_at: sigTsIso,
-              }, { onConflict: "account_id,symbol,timeframe,bar_timestamp" });
-              workerStatus = `CANDIDATE_REJECTED: ${candRes.reason}`;
-            } else {
-              const aiEval = evaluateFastScalpTrade(
-                latestSig,
-                account,
-                candRes.candidate,
-                quotesRes.usdInrRate,
-                isCryptoSelected
-              );
-
-              const dataSrcLabel = isCryptoSelected
-                ? quotesRes.btcSource
-                : "Angel One SmartAPI";
-
-              await supabase.from("ai_signals").upsert({
-                account_id: account.id,
-                symbol: selected,
-                exchange: candRes.candidate.exchange,
-                timeframe: "1m",
-                bar_timestamp: sigTsIso,
-                v12_signal: latestSig.signal,
-                v12_confidence: latestSig.confidence,
-                spot_price: latestSig.closePrice,
-                ai_decision: aiEval.decision,
-                ai_score: aiEval.score,
-                ai_reason: aiEval.reason,
-                selected_option_symbol: candRes.candidate.symbol,
-                selected_option_token: candRes.candidate.token,
-                selected_option_ltp: candRes.candidate.ltp,
-                lot_size: candRes.candidate.lotSize,
-                factor_breakdown: aiEval.breakdown,
-                warnings: aiEval.warnings,
-                data_source: dataSrcLabel,
-                strategy_version: STRATEGY_VERSION,
-                created_at: sigTsIso,
-              }, { onConflict: "account_id,symbol,timeframe,bar_timestamp" });
-
-              if (aiEval.decision === "APPROVED") {
-                const openRes = await openPaperPosition(
-                  supabase,
-                  account,
-                  candRes.candidate,
-                  latestSig,
-                  aiEval,
-                  selected,
-                  quotesRes.usdInrRate,
-                  isCryptoSelected,
-                  dataSrcLabel
-                );
-                workerStatus = openRes.ok
-                  ? `EXECUTED_${candRes.candidate.symbol} (${openRes.positionId})`
-                  : `EXECUTION_BLOCKED: ${openRes.error}`;
+              if (isDuplicateBarSignal) {
+                workerStatus = `DUPLICATE_SIGNAL_BLOCKED (${latestSig.signal} on same 1m bar)`;
               } else {
-                workerStatus = `AI_REJECTED_${selected} (${aiEval.score}/100)`;
+                const budgetInr = computeAllocatedBudget(account);
+                let candRes: { ok: true; candidate: AICandidateContract } | { ok: false; reason: string };
+
+                if (isCryptoSelected) {
+                  if (!quotesRes.btcPrice || quotesRes.btcPrice <= 0) {
+                    candRes = { ok: false, reason: "Live Bitcoin quote unavailable" };
+                  } else {
+                    candRes = {
+                      ok: true,
+                      candidate: {
+                        symbol: "BITCOIN",
+                        token: "BTCUSDT",
+                        exchange: "CRYPTO",
+                        optionType: "SPOT",
+                        strikePrice: 0,
+                        expiryDate: "",
+                        lotSize: 1,
+                        ltp: quotesRes.btcPrice,
+                        volume: 0,
+                        oi: 0,
+                        spreadPct: 0.0001,
+                        approxDelta: 1.0,
+                      },
+                    };
+                  }
+                } else if (isEqStock) {
+                  const q = quotesRes.quoteBySymbol.get(selected);
+                  if (!q || q.ltp <= 0) {
+                    candRes = { ok: false, reason: `Live Angel One quote unavailable for ${selected}` };
+                  } else {
+                    candRes = {
+                      ok: true,
+                      candidate: {
+                        symbol: selected,
+                        token: instTok,
+                        exchange: instExch,
+                        optionType: "EQ",
+                        strikePrice: 0,
+                        expiryDate: "",
+                        lotSize: lotSz,
+                        ltp: q.ltp,
+                        volume: q.tradeVolume || 0,
+                        oi: 0,
+                        spreadPct: 0.0005,
+                        approxDelta: 1.0,
+                      },
+                    };
+                  }
+                } else {
+                  candRes = await selectRealOptionCandidate(
+                    supabase,
+                    selected,
+                    latestSig.closePrice,
+                    latestSig.signal === "BUY",
+                    budgetInr,
+                    todayIst,
+                    istMinutes
+                  );
+                }
+
+                if (!candRes.ok) {
+                  if (shouldLogHoldOrReject) {
+                    await supabase.from("ai_signals").insert({
+                      account_id: account.id,
+                      symbol: selected,
+                      underlying: selected,
+                      timeframe: "1m",
+                      bar_timestamp: sigTsIso,
+                      stage1_signal: latestSig.signal,
+                      stage1_confidence: latestSig.confidence,
+                      close_price: latestSig.closePrice,
+                      baseline: latestSig.baseline,
+                      fuel_state: latestSig.fuelState,
+                      rsi: latestSig.rsi,
+                      chop_index: latestSig.chopIndex,
+                      adx: latestSig.adx,
+                      ai_decision: "REJECTED",
+                      ai_score: latestSig.confidence,
+                      ai_reason: candRes.reason,
+                      ai_breakdown: { ...latestSig.breakdown, marketTrend: latestSig.marketTrend, warnings: latestSig.warnings },
+                      risk_status: "CANDIDATE_UNAVAILABLE",
+                      risk_reason: candRes.reason,
+                      executed: false,
+                      position_id: null,
+                      data_source: dataSrcLabel,
+                      strategy_version: STRATEGY_VERSION,
+                      created_at: sigTsIso,
+                    });
+                  }
+                  workerStatus = `CANDIDATE_REJECTED: ${candRes.reason}`;
+                } else {
+                  const aiEval = evaluateSmartScalpTrade(
+                    latestSig,
+                    account,
+                    candRes.candidate,
+                    quotesRes.usdInrRate,
+                    isCryptoSelected
+                  );
+
+                  let executed = false;
+                  let positionId: string | null = null;
+                  let riskStatus = aiEval.decision === "APPROVED" ? "PASSED" : "BLOCKED";
+                  let riskReason = aiEval.decision === "APPROVED"
+                    ? `SL ${aiEval.stopLoss}, TP ${aiEval.takeProfit}, R:R ${aiEval.riskRewardRatio}:1`
+                    : aiEval.reason;
+
+                  if (aiEval.decision === "APPROVED") {
+                    const openRes = await openPaperPosition(
+                      supabase,
+                      account,
+                      candRes.candidate,
+                      latestSig,
+                      aiEval,
+                      selected,
+                      quotesRes.usdInrRate,
+                      isCryptoSelected,
+                      dataSrcLabel
+                    );
+                    if (openRes.ok) {
+                      executed = true;
+                      positionId = openRes.positionId;
+                      workerStatus = `EXECUTED_${candRes.candidate.symbol} (${openRes.positionId})`;
+                      await supabase.from("system_kv").upsert({
+                        key: `last_trade_signal:${selected}`,
+                        value: {
+                          signal: latestSig.signal,
+                          barTime: latestSig.barTime,
+                          price: candRes.candidate.ltp,
+                          atMs: Date.now(),
+                        },
+                        updated_at: sigTsIso,
+                      });
+                    } else {
+                      riskStatus = "EXECUTION_BLOCKED";
+                      riskReason = openRes.error;
+                      workerStatus = `EXECUTION_BLOCKED: ${openRes.error}`;
+                    }
+                  } else {
+                    workerStatus = `AI_REJECTED_${selected} (${aiEval.score}/100)`;
+                  }
+
+                  if (executed || shouldLogHoldOrReject) {
+                    await supabase.from("ai_signals").insert({
+                      account_id: account.id,
+                      symbol: candRes.candidate.symbol,
+                      underlying: selected,
+                      timeframe: "1m",
+                      bar_timestamp: sigTsIso,
+                      stage1_signal: latestSig.signal,
+                      stage1_confidence: latestSig.confidence,
+                      close_price: latestSig.closePrice,
+                      baseline: latestSig.baseline,
+                      fuel_state: latestSig.fuelState,
+                      rsi: latestSig.rsi,
+                      chop_index: latestSig.chopIndex,
+                      adx: latestSig.adx,
+                      ai_decision: aiEval.decision,
+                      ai_score: aiEval.score,
+                      ai_reason: aiEval.reason,
+                      ai_breakdown: {
+                        ...aiEval.breakdown,
+                        marketTrend: latestSig.marketTrend,
+                        buyScore: latestSig.buyScore,
+                        sellScore: latestSig.sellScore,
+                        entryPrice: candRes.candidate.ltp,
+                        stopLoss: aiEval.stopLoss,
+                        takeProfit: aiEval.takeProfit,
+                        riskRewardRatio: aiEval.riskRewardRatio,
+                        selectedContract: candRes.candidate.symbol,
+                        lotSize: candRes.candidate.lotSize,
+                        warnings: aiEval.warnings,
+                      },
+                      risk_status: riskStatus,
+                      risk_reason: riskReason,
+                      executed,
+                      position_id: positionId,
+                      data_source: dataSrcLabel,
+                      strategy_version: STRATEGY_VERSION,
+                      created_at: sigTsIso,
+                    });
+                  }
+                }
               }
             }
           }

@@ -236,12 +236,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         <div className="bg-white rounded-2xl border border-slate-200 shadow-card overflow-hidden">
           {aiSignals.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-500">
-              No V12 signals evaluated yet. Turn Auto Trade ON to scan incoming closed bars.
+              No AI decisions recorded yet. Turn Auto Trade ON to evaluate live market setups.
             </div>
           ) : (
             <div className="divide-y divide-slate-100">
               {aiSignals.map((sig) => {
                 const isApp = sig.ai_decision === 'APPROVED';
+                const sigDir = sig.stage1_signal || 'HOLD';
+                const bd = (sig.ai_breakdown || {}) as Record<string, any>;
+                const trend = bd.marketTrend;
+                const sl = bd.stopLoss;
+                const tp = bd.takeProfit;
+                const rr = bd.riskRewardRatio;
                 return (
                   <button
                     key={sig.id}
@@ -253,13 +259,20 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         <span className="text-xs font-bold text-slate-900">{sig.symbol}</span>
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                            sig.v12_signal === 'BUY'
+                            sigDir === 'BUY'
                               ? 'bg-emerald-50 text-emerald-700'
-                              : 'bg-red-50 text-red-700'
+                              : sigDir === 'SELL'
+                              ? 'bg-red-50 text-red-700'
+                              : 'bg-amber-50 text-amber-700'
                           }`}
                         >
-                          V12 {sig.v12_signal} ({sig.v12_confidence}%)
+                          {sigDir} ({sig.stage1_confidence}%)
                         </span>
+                        {trend && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700">
+                            Trend: {trend}
+                          </span>
+                        )}
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                             isApp ? 'bg-blue-50 text-[#3F5BD9]' : 'bg-slate-100 text-slate-600'
@@ -267,10 +280,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                         >
                           {sig.ai_decision} • {sig.ai_score}/100
                         </span>
+                        {sig.risk_status && (
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-slate-50 border border-slate-200 text-slate-600">
+                            {sig.risk_status}
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-slate-600 line-clamp-2">{sig.ai_reason}</p>
-                      <div className="text-[10px] text-slate-400">
-                        {formatIstDateTime(sig.bar_timestamp)} • Spot {formatNumber(sig.spot_price)}
+                      <div className="text-[10px] text-slate-400 flex flex-wrap gap-x-2">
+                        <span>{formatIstDateTime(sig.bar_timestamp)}</span>
+                        <span>• Price {formatNumber(sig.close_price)}</span>
+                        {sl > 0 && tp > 0 && <span>• SL {formatNumber(sl)} / TP {formatNumber(tp)}</span>}
+                        {rr > 0 && <span>• R:R {rr}:1</span>}
                       </div>
                     </div>
                     <span className="text-xs font-semibold text-[#3F5BD9] shrink-0">Inspect →</span>

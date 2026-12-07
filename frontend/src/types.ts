@@ -148,22 +148,27 @@ export interface TransactionItem {
 export interface AISignalRecord {
   id: string;
   symbol: string;
-  exchange: string;
+  underlying?: string;
   timeframe: string;
   bar_timestamp: string;
-  v12_signal: 'BUY' | 'SELL' | 'HOLD';
-  v12_confidence: number;
-  spot_price: number;
+  stage1_signal: 'BUY' | 'SELL' | 'HOLD';
+  stage1_confidence: number;
+  close_price: number;
+  baseline?: number;
+  fuel_state?: string;
+  rsi?: number;
+  chop_index?: number;
+  adx?: number;
   ai_decision: 'APPROVED' | 'REJECTED' | 'WAITING';
   ai_score: number;
   ai_reason: string;
-  selected_option_symbol: string | null;
-  selected_option_token: string | null;
-  selected_option_ltp: number | null;
-  lot_size: number | null;
-  factor_breakdown: Record<string, { score: number; max: number; note: string }>;
-  warnings: string[];
+  ai_breakdown?: Record<string, any>;
+  risk_status?: string;
+  risk_reason?: string;
+  executed?: boolean;
+  position_id?: string | null;
   data_source: string;
+  strategy_version?: string;
   created_at: string;
 }
 
@@ -315,12 +320,19 @@ export interface ReplayTradeItem {
 
 export interface ReplaySignalItem {
   barTime: number;
-  signal: 'BUY' | 'SELL';
+  signal: 'BUY' | 'SELL' | 'HOLD';
   decision: 'APPROVED' | 'REJECTED' | 'WAITING';
+  trend?: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
+  buyScore?: number;
+  sellScore?: number;
   score: number;
   reason: string;
   spotPrice: number;
   contract: string;
+  entryPrice?: number;
+  stopLoss?: number;
+  takeProfit?: number;
+  riskRewardRatio?: number;
 }
 
 export interface ReplaySession {
