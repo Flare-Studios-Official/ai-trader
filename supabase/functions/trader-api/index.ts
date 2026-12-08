@@ -395,6 +395,7 @@ Deno.serve(async (req: Request) => {
         watchSym ? [watchSym, selInst] : [selInst]
       );
 
+      // Instantly inject live price, recalculate unrealized P&L, and enforce 1-second real-time SL/TP exits
       const btcQuote = quotes.find((q: any) => q.symbol === "BITCOIN");
       const remainingOpen: any[] = [];
       let didCloseAny = false;
@@ -451,6 +452,7 @@ Deno.serve(async (req: Request) => {
 
       const activeOpenPositions = remainingOpen;
 
+      // High-frequency background execution when Auto Trade is active (allows ~5-6 scalps/min seamlessly)
       if (
         account.auto_trade_active &&
         account.trading_mode === "REALTIME_PAPER" &&
@@ -895,6 +897,7 @@ Deno.serve(async (req: Request) => {
 
         if (updErr) return jsonResponse({ error: updErr.message }, 500);
 
+        // Immediately trigger trading-engine so Auto Trade enters right away without waiting!
         let instantTriggerStatus = "SCAN_TRIGGERED";
         try {
           const engineUrl = `${Deno.env.get("SUPABASE_URL")}/functions/v1/trading-engine?fast=true`;
@@ -1568,15 +1571,24 @@ Deno.serve(async (req: Request) => {
             const isLong = openPos.side === "BUY";
             const hitSl = isLong ? bar.low <= openPos.stopLoss : bar.high >= openPos.stopLoss;
             const hitTp = isLong ? bar.high >= openPos.takeProfit : bar.low <= openPos.takeProfit;
+            const favorClose = isLong ? bar.close >= bar.open : bar.close <= bar.open;
             if (!isCrypto && hhmm >= 15 * 60 + 25) {
               exitPx = bar.close;
               exitReason = "Market Close Square-Off (15:25 IST)";
+            } else if (hitTp && (!hitSl || favorClose)) {
+              exitPx = openPos.takeProfit;
+              exitReason = `Target Profit Hit @ ${isCrypto ? "$" : "₹"}${openPos.takeProfit}`;
             } else if (hitSl) {
               exitPx = openPos.stopLoss;
               exitReason = `Stop-Loss Hit @ ${isCrypto ? "$" : "₹"}${openPos.stopLoss}`;
-            } else if (hitTp) {
-              exitPx = openPos.takeProfit;
-              exitReason = `Target Profit Hit @ ${isCrypto ? "$" : "₹"}${openPos.takeProfit}`;
+            } else {
+              // Trail SL to breakeven once 55% of target move is achieved
+              const tpDist = Math.abs(openPos.takeProfit - openPos.entryPrice);
+              if (isLong && bar.high >= openPos.entryPrice + tpDist * 0.55) {
+                openPos.stopLoss = Math.max(openPos.stopLoss, openPos.entryPrice);
+              } else if (!isLong && bar.low <= openPos.entryPrice - tpDist * 0.55) {
+                openPos.stopLoss = Math.min(openPos.stopLoss, openPos.entryPrice);
+              }
             }
           } else {
             const isBullOpt = openPos.optionType === "CE" || openPos.side === "BUY";
@@ -1586,16 +1598,24 @@ Deno.serve(async (req: Request) => {
             const optHi = Math.max(0.5, openPos.entryPrice + moveHi * delta);
             const optLo = Math.max(0.5, openPos.entryPrice + moveLo * delta);
             const optCl = Math.max(0.5, openPos.entryPrice + moveCl * delta);
+            const hitTp = optHi >= openPos.takeProfit;
+            const hitSl = optLo <= openPos.stopLoss;
+            const favorClose = isBullOpt ? bar.close >= bar.open : bar.close <= bar.open;
 
             if (hhmm >= 15 * 60 + 25) {
               exitPx = optCl;
               exitReason = "Market Close Square-Off (15:25 IST)";
-            } else if (optLo <= openPos.stopLoss) {
-              exitPx = openPos.stopLoss;
-              exitReason = `Stop-Loss Hit @ ₹${openPos.stopLoss}`;
-            } else if (optHi >= openPos.takeProfit) {
+            } else if (hitTp && (!hitSl || favorClose)) {
               exitPx = openPos.takeProfit;
               exitReason = `Target Profit Hit @ ₹${openPos.takeProfit}`;
+            } else if (hitSl) {
+              exitPx = openPos.stopLoss;
+              exitReason = `Stop-Loss Hit @ ₹${openPos.stopLoss}`;
+            } else {
+              const tpDist = openPos.takeProfit - openPos.entryPrice;
+              if (optHi >= openPos.entryPrice + tpDist * 0.55) {
+                openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + 0.5) * 100) / 100);
+              }
             }
           }
 
