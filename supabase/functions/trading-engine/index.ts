@@ -267,15 +267,24 @@ async function evaluateAndUpdatePositions(
       await closePaperPosition(supabase, account, pos, livePx, closeReason, usdInrRate);
       closedCount++;
     } else {
+      // Two-stage profit protection: lock breakeven at +45% TP, trail +40% TP at +75% TP
       let nextStopLoss = Number(pos.stop_loss);
-      if (isCrypto) {
-        if (isLong && livePx >= entryPx * 1.0035) {
-          nextStopLoss = Math.max(nextStopLoss, Math.round(entryPx * 1.0010 * 100) / 100);
-        } else if (!isLong && livePx <= entryPx * 0.9965) {
-          nextStopLoss = Math.min(nextStopLoss, Math.round(entryPx * 0.9990 * 100) / 100);
+      const tpDist = Math.abs(Number(pos.take_profit) - entryPx);
+      if (tpDist > 0) {
+        if (isLong) {
+          if (livePx >= entryPx + tpDist * 0.75) {
+            nextStopLoss = Math.max(nextStopLoss, Math.round((entryPx + tpDist * 0.40) * 100) / 100);
+          } else if (livePx >= entryPx + tpDist * 0.45) {
+            const beBuffer = isCrypto ? entryPx * 1.0004 : entryPx + 0.5;
+            nextStopLoss = Math.max(nextStopLoss, Math.round(beBuffer * 100) / 100);
+          }
+        } else {
+          if (livePx <= entryPx - tpDist * 0.75) {
+            nextStopLoss = Math.min(nextStopLoss, Math.round((entryPx - tpDist * 0.40) * 100) / 100);
+          } else if (livePx <= entryPx - tpDist * 0.45) {
+            nextStopLoss = Math.min(nextStopLoss, Math.round(entryPx * 0.9996 * 100) / 100);
+          }
         }
-      } else if (isLong && livePx >= entryPx * 1.05) {
-        nextStopLoss = Math.max(nextStopLoss, Math.round((entryPx + 1.0) * 100) / 100);
       }
 
       openUnrealizedInr += unrealizedInr;
@@ -293,11 +302,17 @@ async function evaluateAndUpdatePositions(
   }
 
   const { data: latestAcc } = await supabase.from("paper_account").select("*").eq("id", account.id).single();
+  const { data: anchorRow } = await supabase
+    .from("system_kv")
+    .select("value")
+    .eq("key", `auto_trade_loss_anchor:${account.id}`)
+    .maybeSingle();
+  const anchorPnl = Number((anchorRow?.value as any)?.anchor_pnl || 0);
   const todayRealized = Number(latestAcc?.today_realized_pnl || 0);
-  const totalDayPnl = todayRealized + openUnrealizedInr;
+  const sessionPnlSinceStart = (todayRealized - anchorPnl) + openUnrealizedInr;
   let dailyLossBreached = false;
 
-  if (totalDayPnl <= -maxDailyLoss && maxDailyLoss > 0) {
+  if (sessionPnlSinceStart <= -maxDailyLoss && maxDailyLoss > 0) {
     dailyLossBreached = true;
     const { data: remOpen } = await supabase
       .from("positions")
@@ -309,6 +324,7 @@ async function evaluateAndUpdatePositions(
       const livePx = isCrypto
         ? btcPrice || Number(pos.current_price)
         : Number(quoteByExchToken.get(`${pos.exchange}:${pos.instrument_token}`)?.ltp || pos.current_price);
+      // Close only if position is currently losing; protect profitable trades
       const isLong = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
       const isLosing = isLong ? livePx < Number(pos.entry_price) : livePx > Number(pos.entry_price);
       if (isLosing) {
@@ -320,7 +336,7 @@ async function evaluateAndUpdatePositions(
       .from("paper_account")
       .update({
         auto_trade_active: false,
-        last_worker_status: `PAUSED_DAILY_LOSS (Day P&L ₹${totalDayPnl.toFixed(0)})`,
+        last_worker_status: `PAUSED_DAILY_LOSS (Session P&L ₹${sessionPnlSinceStart.toFixed(0)})`,
         updated_at: new Date().toISOString(),
       })
       .eq("id", account.id);
@@ -491,11 +507,8 @@ Deno.serve(async (req: Request) => {
         Number(account.today_realized_pnl || 0) >= Number(account.daily_profit_target)
       ) {
         workerStatus = "DAILY_PROFIT_TARGET_ACHIEVED";
-      } else if (
-        maxDailyLoss > 0 &&
-        Number(account.today_realized_pnl || 0) <= -maxDailyLoss
-      ) {
-        workerStatus = `DAILY_LOSS_LIMIT_REACHED (Today ₹${Number(account.today_realized_pnl).toFixed(0)})`;
+      } else if (posCheck.dailyLossBreached) {
+        workerStatus = `DAILY_LOSS_LIMIT_REACHED`;
       } else {
         const { data: cdRow } = await supabase
           .from("system_kv")
@@ -635,6 +648,7 @@ Deno.serve(async (req: Request) => {
                 });
               }
             } else {
+              // Duplicate-signal protection: block entering the exact same direction on the exact same 1m bar
               const { data: dupRow } = await supabase
                 .from("system_kv")
                 .select("value")

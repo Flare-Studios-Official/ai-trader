@@ -882,6 +882,12 @@ Deno.serve(async (req: Request) => {
         }
 
         const nowIso = new Date().toISOString();
+        await supabase.from("system_kv").upsert({
+          key: `auto_trade_loss_anchor:${account.id}`,
+          value: { anchor_pnl: Number(account.today_realized_pnl || 0), at: nowIso },
+          updated_at: nowIso,
+        });
+
         const { data: updated, error: updErr } = await supabase
           .from("paper_account")
           .update({
@@ -1582,12 +1588,20 @@ Deno.serve(async (req: Request) => {
               exitPx = openPos.stopLoss;
               exitReason = `Stop-Loss Hit @ ${isCrypto ? "$" : "₹"}${openPos.stopLoss}`;
             } else {
-              // Trail SL to breakeven once 55% of target move is achieved
+              // Two-stage profit protection: lock breakeven at +45% TP, trail +40% TP at +75% TP
               const tpDist = Math.abs(openPos.takeProfit - openPos.entryPrice);
-              if (isLong && bar.high >= openPos.entryPrice + tpDist * 0.55) {
-                openPos.stopLoss = Math.max(openPos.stopLoss, openPos.entryPrice);
-              } else if (!isLong && bar.low <= openPos.entryPrice - tpDist * 0.55) {
-                openPos.stopLoss = Math.min(openPos.stopLoss, openPos.entryPrice);
+              if (isLong) {
+                if (bar.high >= openPos.entryPrice + tpDist * 0.75) {
+                  openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + tpDist * 0.40) * 100) / 100);
+                } else if (bar.high >= openPos.entryPrice + tpDist * 0.45) {
+                  openPos.stopLoss = Math.max(openPos.stopLoss, openPos.entryPrice);
+                }
+              } else {
+                if (bar.low <= openPos.entryPrice - tpDist * 0.75) {
+                  openPos.stopLoss = Math.min(openPos.stopLoss, Math.round((openPos.entryPrice - tpDist * 0.40) * 100) / 100);
+                } else if (bar.low <= openPos.entryPrice - tpDist * 0.45) {
+                  openPos.stopLoss = Math.min(openPos.stopLoss, openPos.entryPrice);
+                }
               }
             }
           } else {
@@ -1613,7 +1627,9 @@ Deno.serve(async (req: Request) => {
               exitReason = `Stop-Loss Hit @ ₹${openPos.stopLoss}`;
             } else {
               const tpDist = openPos.takeProfit - openPos.entryPrice;
-              if (optHi >= openPos.entryPrice + tpDist * 0.55) {
+              if (optHi >= openPos.entryPrice + tpDist * 0.75) {
+                openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + tpDist * 0.40) * 100) / 100);
+              } else if (optHi >= openPos.entryPrice + tpDist * 0.45) {
                 openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + 0.5) * 100) / 100);
               }
             }
