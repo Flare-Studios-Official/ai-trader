@@ -30,13 +30,55 @@ const INITIAL_CHART_TABS: ChartTabSpec[] = [
 export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<MainTab>('home');
-  const [positionsSubTab, setPositionsSubTab] = useState<PositionsSubTab>('positions');
-  const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>('trades');
-  const [chainUnderlying, setChainUnderlying] = useState<string>('NIFTY');
+  const [activeTab, setActiveTab] = useState<MainTab>(() => {
+    try {
+      const saved = localStorage.getItem('ai_trader_active_tab');
+      if (saved === 'home' || saved === 'charts' || saved === 'positions' || saved === 'orders' || saved === 'account') {
+        return saved;
+      }
+    } catch {}
+    return 'home';
+  });
+  const [positionsSubTab, setPositionsSubTab] = useState<PositionsSubTab>(() => {
+    try {
+      const saved = localStorage.getItem('ai_trader_positions_subtab');
+      if (saved) return saved as PositionsSubTab;
+    } catch {}
+    return 'positions';
+  });
+  const [ordersSubTab, setOrdersSubTab] = useState<OrdersSubTab>(() => {
+    try {
+      const saved = localStorage.getItem('ai_trader_orders_subtab');
+      if (saved) return saved as OrdersSubTab;
+    } catch {}
+    return 'trades';
+  });
+  const [chainUnderlying, setChainUnderlying] = useState<string>(() => {
+    try {
+      return localStorage.getItem('ai_trader_chain_underlying') || 'NIFTY';
+    } catch {
+      return 'NIFTY';
+    }
+  });
 
   const [chartTabs, setChartTabs] = useState<ChartTabSpec[]>(INITIAL_CHART_TABS);
-  const [activeChartId, setActiveChartId] = useState<string>('NIFTY');
+  const [activeChartId, setActiveChartId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('ai_trader_active_chart_id') || 'NIFTY';
+    } catch {
+      return 'NIFTY';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ai_trader_active_tab', activeTab);
+      localStorage.setItem('ai_trader_positions_subtab', positionsSubTab);
+      localStorage.setItem('ai_trader_orders_subtab', ordersSubTab);
+      localStorage.setItem('ai_trader_chain_underlying', chainUnderlying);
+      localStorage.setItem('ai_trader_active_chart_id', activeChartId);
+    } catch {}
+  }, [activeTab, positionsSubTab, ordersSubTab, chainUnderlying, activeChartId]);
 
   const [showAutoTradeModal, setShowAutoTradeModal] = useState(false);
   const [showSearchModal, setShowSearchModal] = useState(false);
