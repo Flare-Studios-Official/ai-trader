@@ -21,6 +21,7 @@ import {
   AICandidateContract,
   computeAllocatedBudget,
   computeSmartScalpSignal,
+  evaluateDynamicExit,
   evaluateSmartScalpTrade,
   STRATEGY_VERSION,
 } from "../_shared/quantEngine.ts";
@@ -251,42 +252,37 @@ async function evaluateAndUpdatePositions(
     const unrealizedInr = Math.round((isLong ? livePx - entryPx : entryPx - livePx) * qty * mult * 100) / 100;
 
     let closeReason: string | null = null;
+    let nextStopLoss = Number(pos.stop_loss);
+
     if (!isCrypto && shouldSquareOffIndian) {
       closeReason = "Market Close Intraday Square-Off (15:25 IST)";
-    } else if (isLong && livePx <= Number(pos.stop_loss)) {
-      closeReason = `Stop-Loss Triggered @ ${livePx}`;
-    } else if (!isLong && livePx >= Number(pos.stop_loss)) {
-      closeReason = `Stop-Loss Triggered @ ${livePx}`;
-    } else if (isLong && livePx >= Number(pos.take_profit)) {
-      closeReason = `Target Profit Hit @ ${livePx}`;
-    } else if (!isLong && livePx <= Number(pos.take_profit)) {
-      closeReason = `Target Profit Hit @ ${livePx}`;
+    } else {
+      const cRes = isCrypto
+        ? await fetchBitcoinCandles("1m", 35)
+        : await fetchAngelCandles(supabase, String(pos.exchange), String(pos.instrument_token), "1m", 10_000);
+      const candles = cRes.ok ? cRes.candles : [];
+      const dyn = evaluateDynamicExit({
+        isLong,
+        entryPrice: entryPx,
+        livePrice: livePx,
+        currentStopLoss: nextStopLoss,
+        candles,
+        isCrypto,
+        qty,
+        usdInrRate,
+        openedAtMs: pos.opened_at ? Date.parse(pos.opened_at) : Date.now(),
+        nowMs: Date.now(),
+      });
+      nextStopLoss = dyn.nextStopLoss;
+      if (dyn.action === "EXIT_NOW") {
+        closeReason = dyn.reason;
+      }
     }
 
     if (closeReason) {
       await closePaperPosition(supabase, account, pos, livePx, closeReason, usdInrRate);
       closedCount++;
     } else {
-      // Two-stage profit protection: lock breakeven at +45% TP, trail +40% TP at +75% TP
-      let nextStopLoss = Number(pos.stop_loss);
-      const tpDist = Math.abs(Number(pos.take_profit) - entryPx);
-      if (tpDist > 0) {
-        if (isLong) {
-          if (livePx >= entryPx + tpDist * 0.75) {
-            nextStopLoss = Math.max(nextStopLoss, Math.round((entryPx + tpDist * 0.40) * 100) / 100);
-          } else if (livePx >= entryPx + tpDist * 0.45) {
-            const beBuffer = isCrypto ? entryPx * 1.0004 : entryPx + 0.5;
-            nextStopLoss = Math.max(nextStopLoss, Math.round(beBuffer * 100) / 100);
-          }
-        } else {
-          if (livePx <= entryPx - tpDist * 0.75) {
-            nextStopLoss = Math.min(nextStopLoss, Math.round((entryPx - tpDist * 0.40) * 100) / 100);
-          } else if (livePx <= entryPx - tpDist * 0.45) {
-            nextStopLoss = Math.min(nextStopLoss, Math.round(entryPx * 0.9996 * 100) / 100);
-          }
-        }
-      }
-
       openUnrealizedInr += unrealizedInr;
       await supabase
         .from("positions")
@@ -584,7 +580,7 @@ Deno.serve(async (req: Request) => {
             const prevSignalLoggedAt = prevScanVal?.last_signal_log_ms ? Number(prevScanVal.last_signal_log_ms) : 0;
             const shouldLogHoldOrReject =
               latestSig.signal !== prevScanVal?.signal ||
-              Date.now() - prevSignalLoggedAt >= 15_000;
+              (latestSig.signal !== "HOLD" && Date.now() - prevSignalLoggedAt >= 15_000);
 
             await supabase.from("system_kv").upsert({
               key: "live_scan_state",
@@ -648,13 +644,20 @@ Deno.serve(async (req: Request) => {
                 });
               }
             } else {
-              // Duplicate-signal protection: block entering the exact same direction on the exact same 1m bar
+              // Duplicate-signal & post-loss guard (Freqtrade confirm_trade_entry + StoplossGuard):
+              // Block same-bar duplicates AND require stronger conviction (>=72) to re-enter same direction after a loss
               const { data: dupRow } = await supabase
                 .from("system_kv")
                 .select("value")
                 .eq("key", `last_trade_signal:${selected}`)
                 .maybeSingle();
               const lastTraded = dupRow?.value as { signal?: string; barTime?: number; atMs?: number } | undefined;
+              const cdVal = cdRow?.value as { last_is_loss?: boolean; last_side?: string; until_ms?: number } | undefined;
+              const isPostLossSameSideWeak =
+                Boolean(cdVal?.last_is_loss) &&
+                cdVal?.last_side === latestSig.signal &&
+                Date.now() - Number(cdVal?.until_ms || 0) < 180_000 &&
+                latestSig.confidence < 72;
               const isDuplicateBarSignal =
                 lastTraded &&
                 lastTraded.signal === latestSig.signal &&
@@ -662,6 +665,8 @@ Deno.serve(async (req: Request) => {
 
               if (isDuplicateBarSignal) {
                 workerStatus = `DUPLICATE_SIGNAL_BLOCKED (${latestSig.signal} on same 1m bar)`;
+              } else if (isPostLossSameSideWeak) {
+                workerStatus = `POST_LOSS_FILTER (${latestSig.signal} conf ${latestSig.confidence} < 72)`;
               } else {
                 const budgetInr = computeAllocatedBudget(account);
                 let candRes: { ok: true; candidate: AICandidateContract } | { ok: false; reason: string };
