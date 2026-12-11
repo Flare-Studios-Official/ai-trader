@@ -13,6 +13,7 @@ export function calcIndianFnOCharges(turnover: number, isBuy: boolean): number {
 }
 
 export function calcCryptoFee(_turnoverInr: number): number {
+  // Flat ₹20 paper brokerage per order (matching cb5cfeb fast-scalp fee structure)
   return 20.0;
 }
 
@@ -128,6 +129,11 @@ export async function openPaperPosition(
   isCrypto: boolean,
   dataSource: string
 ): Promise<{ ok: true; positionId: string } | { ok: false; error: string }> {
+  const isLongContract =
+    candidate.optionType === "CE" || candidate.optionType === "PE"
+      ? true
+      : v12Sig.signal === "BUY";
+  // Exact real-time market fill price so buy/sell prices always match the live chart
   const fillPrice = Math.round(candidate.ltp * 100) / 100;
 
   const side = isCrypto
@@ -214,20 +220,22 @@ export async function openPaperPosition(
     currency: isCrypto ? "USD" : "INR",
   });
 
-  const newAvail = Math.round((avail - investedInr - entryCharges) * 100) / 100;
-  const newInv = Math.round((Number(account.invested_amount || 0) + investedInr) * 100) / 100;
-  const newCharges = Math.round((Number(account.total_charges_paid || 0) + entryCharges) * 100) / 100;
-
-  await supabase
-    .from("paper_account")
-    .update({
-      available_balance: newAvail,
-      invested_amount: newInv,
-      total_charges_paid: newCharges,
-      today_trades_count: Number(account.today_trades_count || 0) + 1,
-      updated_at: nowIso,
-    })
-    .eq("id", account.id);
+  const { error: recErr } = await supabase.rpc("reconcile_paper_account", { p_account_id: account.id });
+  if (recErr) {
+    const newAvail = Math.round((avail - investedInr - entryCharges) * 100) / 100;
+    const newInv = Math.round((Number(account.invested_amount || 0) + investedInr) * 100) / 100;
+    const newCharges = Math.round((Number(account.total_charges_paid || 0) + entryCharges) * 100) / 100;
+    await supabase
+      .from("paper_account")
+      .update({
+        available_balance: newAvail,
+        invested_amount: newInv,
+        total_charges_paid: newCharges,
+        today_trades_count: Number(account.today_trades_count || 0) + 1,
+        updated_at: nowIso,
+      })
+      .eq("id", account.id);
+  }
 
   return { ok: true, positionId: posId };
 }
@@ -242,6 +250,7 @@ export async function closePaperPosition(
 ): Promise<{ realizedPnlInr: number }> {
   const isCrypto = pos.asset_type === "CRYPTO_SPOT" || pos.symbol.includes("BTC");
   const isLongContract = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
+  // Exact real-time market exit price matching live tick
   const filledExit = Math.round(marketExitPrice * 100) / 100;
 
   const qty = Number(pos.quantity);
@@ -301,8 +310,9 @@ export async function closePaperPosition(
     currency: pos.currency || "INR",
   });
 
-  const isStopLoss = exitReason.toLowerCase().includes("stop-loss");
-  const cooldownMs = isStopLoss ? 20_000 : 14_000;
+  // Post-loss cooldown discipline (Freqtrade StoplossGuard pattern): 45s pause after a loss to avoid revenge/chop re-entry; fast 10s after win
+  const isStopLoss = netRealizedInr <= 0 || exitReason.toLowerCase().includes("stop-loss");
+  const cooldownMs = isStopLoss ? 45_000 : 10_000;
   await supabase.from("system_kv").upsert({
     key: `cooldown:${pos.underlying}`,
     value: {
@@ -310,34 +320,39 @@ export async function closePaperPosition(
       closed_at: nowIso,
       last_reason: exitReason,
       last_pnl: netRealizedInr,
+      last_side: isLongContract ? "BUY" : "SELL",
+      last_is_loss: netRealizedInr <= 0,
     },
     updated_at: nowIso,
   });
 
-  const { data: remOpen } = await supabase
-    .from("positions")
-    .select("invested_amount")
-    .eq("account_id", account.id)
-    .eq("status", "OPEN");
-  const remInvested = (remOpen || []).reduce((s: number, r: any) => s + Number(r.invested_amount || 0), 0);
+  const { error: recErr } = await supabase.rpc("reconcile_paper_account", { p_account_id: account.id });
+  if (recErr) {
+    const { data: remOpen } = await supabase
+      .from("positions")
+      .select("invested_amount")
+      .eq("account_id", account.id)
+      .eq("status", "OPEN");
+    const remInvested = (remOpen || []).reduce((s: number, r: any) => s + Number(r.invested_amount || 0), 0);
 
-  const { data: freshAcc } = await supabase.from("paper_account").select("*").eq("id", account.id).single();
-  const baseAvail = Number(freshAcc?.available_balance ?? account.available_balance);
-  const baseRealized = Number(freshAcc?.realized_pnl ?? account.realized_pnl);
-  const baseTodayRealized = Number(freshAcc?.today_realized_pnl ?? account.today_realized_pnl);
-  const baseCharges = Number(freshAcc?.total_charges_paid ?? account.total_charges_paid);
+    const { data: freshAcc } = await supabase.from("paper_account").select("*").eq("id", account.id).single();
+    const baseAvail = Number(freshAcc?.available_balance ?? account.available_balance);
+    const baseRealized = Number(freshAcc?.realized_pnl ?? account.realized_pnl);
+    const baseTodayRealized = Number(freshAcc?.today_realized_pnl ?? account.today_realized_pnl);
+    const baseCharges = Number(freshAcc?.total_charges_paid ?? account.total_charges_paid);
 
-  await supabase
-    .from("paper_account")
-    .update({
-      available_balance: Math.round((baseAvail + creditBackInr) * 100) / 100,
-      invested_amount: Math.round(remInvested * 100) / 100,
-      realized_pnl: Math.round((baseRealized + netRealizedInr) * 100) / 100,
-      today_realized_pnl: Math.round((baseTodayRealized + netRealizedInr) * 100) / 100,
-      total_charges_paid: Math.round((baseCharges + exitCharges) * 100) / 100,
-      updated_at: nowIso,
-    })
-    .eq("id", account.id);
+    await supabase
+      .from("paper_account")
+      .update({
+        available_balance: Math.round((baseAvail + creditBackInr) * 100) / 100,
+        invested_amount: Math.round(remInvested * 100) / 100,
+        realized_pnl: Math.round((baseRealized + netRealizedInr) * 100) / 100,
+        today_realized_pnl: Math.round((baseTodayRealized + netRealizedInr) * 100) / 100,
+        total_charges_paid: Math.round((baseCharges + exitCharges) * 100) / 100,
+        updated_at: nowIso,
+      })
+      .eq("id", account.id);
+  }
 
   return { realizedPnlInr: netRealizedInr };
 }

@@ -421,7 +421,7 @@ export function computeAllocatedBudget(account: any): number {
   return Math.max(0, Math.min(avail, remainingCapCeiling, desired));
 }
 
-export const STRATEGY_VERSION = "v4_candle_dynamic";
+export const STRATEGY_VERSION = "v5_quant_master";
 
 export type MarketRegime =
   | 'STRONG_BULL'
@@ -447,6 +447,8 @@ export interface SmartScalpSignal extends V12State {
   vwap: number;
   volRatio: number;
   rangeExpansion: number;
+  candlePressure?: CandlePressure;
+  detectedPatterns?: string[];
   warnings: string[];
   breakdown: Record<string, { score: number; max: number; note: string }>;
   decisionReason: string;
@@ -720,8 +722,9 @@ export function computeSmartScalpSignal(
     marketRegime = 'UNCERTAIN';
   }
 
-  const liveAboveOpen = safeLive > bar.open || (safeLive > prevBar.close && bar.close >= prevBar.close) || strongBullTrend;
-  const liveBelowOpen = safeLive < bar.open || (safeLive < prevBar.close && bar.close <= prevBar.close) || strongBearTrend;
+  const candlePat = analyzeCandlestickPatterns(merged);
+  const liveAboveOpen = safeLive > bar.open && (safeLive >= prevBar.close || candlePat.pressure === 'STRONG_BULL' || bullBreakout);
+  const liveBelowOpen = safeLive < bar.open && (safeLive <= prevBar.close || candlePat.pressure === 'STRONG_BEAR' || bearBreakout);
 
   // --- Independent BUY Scoring (0-100) ---
   let buyTrend = 0;
@@ -741,12 +744,12 @@ export function computeSmartScalpSignal(
   if (liveAboveOpen && ema21Rising) buyMom += 3;
 
   let buyCandle = 0;
-  if (bullBreakout || bullEngulf) buyCandle += 12;
+  if (bullBreakout || bullEngulf || candlePat.bullishPatternScore >= 14) buyCandle += 12;
   else if (bar.close >= bar.open && bodyRatio >= 0.45 && uWickRatio <= 0.28) buyCandle += 10;
   else if (lWickRatio >= 0.42 && uWickRatio <= 0.25 && bar.close >= prevBar.close) buyCandle += 8;
   else if (bar.close >= bar.open) buyCandle += 4;
-  if (higherLowStair || bullBars3 >= 2) buyCandle += 8;
-  else if (!bullExhausted) buyCandle += 3;
+  if (higherLowStair || bullBars3 >= 2 || candlePat.pressure === 'STRONG_BULL') buyCandle += 8;
+  else if (!bullExhausted && candlePat.pressure !== 'BUYING_EXHAUSTION') buyCandle += 3;
 
   let buyVolSr = 0;
   if (chopIndex < 52 && adx >= 20) buyVolSr += 9;
@@ -784,12 +787,12 @@ export function computeSmartScalpSignal(
   if (liveBelowOpen && ema21Falling) sellMom += 3;
 
   let sellCandle = 0;
-  if (bearBreakout || bearEngulf) sellCandle += 12;
+  if (bearBreakout || bearEngulf || candlePat.bearishPatternScore >= 14) sellCandle += 12;
   else if (bar.close <= bar.open && bodyRatio >= 0.45 && lWickRatio <= 0.28) sellCandle += 10;
   else if (uWickRatio >= 0.42 && lWickRatio <= 0.25 && bar.close <= prevBar.close) sellCandle += 8;
   else if (bar.close <= bar.open) sellCandle += 4;
-  if (lowerHighStair || bearBars3 >= 2) sellCandle += 8;
-  else if (!bearExhausted) sellCandle += 3;
+  if (lowerHighStair || bearBars3 >= 2 || candlePat.pressure === 'STRONG_BEAR') sellCandle += 8;
+  else if (!bearExhausted && candlePat.pressure !== 'SELLING_EXHAUSTION') sellCandle += 3;
 
   let sellVolSr = 0;
   if (chopIndex < 52 && adx >= 20) sellVolSr += 9;
@@ -822,9 +825,11 @@ export function computeSmartScalpSignal(
   const counterTrendBear = marketTrend === 'BULLISH' && marketRegime !== 'POSSIBLE_REVERSAL';
 
   const buyBlocked =
-    rsi > 75 ||
+    rsi > 74 ||
     counterTrendBull ||
     falseBullBreakout ||
+    candlePat.pressure === 'BUYING_EXHAUSTION' ||
+    candlePat.bearishPatternScore >= 14 ||
     (bullExhausted && !strongBullTrend) ||
     (roomCeilAtr > -0.1 && roomCeilAtr < 0.25 && !higherLowStair && !bullBreakout) ||
     !liveAboveOpen ||
@@ -832,9 +837,11 @@ export function computeSmartScalpSignal(
     (htfBias === -1 && ema9 <= ema21);
 
   const sellBlocked =
-    rsi < 25 ||
+    rsi < 26 ||
     counterTrendBear ||
     falseBearBreakout ||
+    candlePat.pressure === 'SELLING_EXHAUSTION' ||
+    candlePat.bullishPatternScore >= 14 ||
     (bearExhausted && !strongBearTrend) ||
     (roomFloorAtr > -0.1 && roomFloorAtr < 0.25 && !lowerHighStair && !bearBreakout) ||
     !liveBelowOpen ||
@@ -950,6 +957,8 @@ export function computeSmartScalpSignal(
     vwap: Math.round(vwap * 100) / 100,
     volRatio,
     rangeExpansion,
+    candlePressure: candlePat.pressure,
+    detectedPatterns: candlePat.detectedPatterns,
     warnings,
     breakdown,
     decisionReason,
@@ -1028,15 +1037,21 @@ export function evaluateSmartScalpTrade(
       ? Math.min(effectiveBudget, Number(account.custom_allocation_amount || 100_000))
       : Math.min(effectiveBudget, 100_000);
     const leverage = 10;
-    const notionalUsd = (marginBudgetInr * leverage) / Math.max(70, usdInrRate);
+    const isReplay = Boolean((account as any).__isReplay);
+    const atrFloorTpPct = isReplay ? (sig.atr * adaptiveTpMult) / Math.max(1, candidate.ltp) : (0.00065 * (adaptiveTpMult / 0.65));
+    const atrFloorSlPct = isReplay ? (sig.atr * adaptiveSlMult) / Math.max(1, candidate.ltp) : (0.00105 * (adaptiveSlMult / 0.98));
+    const cfgTpPct = Math.max(0.0005, atrFloorTpPct, Number(account.target_profit_pct || 0.06) / 100);
+    const cfgSlPct = Math.max(0.0009, atrFloorSlPct, cfgTpPct * 1.25, Number(account.stop_loss_pct || 0.09) / 100);
+
+    // Risk-based position sizing cap (QuantConnect LEAN pattern): respect risk_per_trade_pct so SL stays controlled
+    const totalEq = Math.max(avail, avail + Number(account.invested_amount || 0));
+    const riskPct = Math.max(0.25, Math.min(5, Number(account.risk_per_trade_pct || 1.0)));
+    const maxRiskInr = Math.max(450, totalEq * (riskPct / 100));
+    const riskCapNotionalUsd = (maxRiskInr / usdInrRate) / Math.max(0.0005, cfgSlPct);
+    const levCapNotionalUsd = (marginBudgetInr * leverage) / Math.max(70, usdInrRate);
+    const notionalUsd = Math.min(levCapNotionalUsd, riskCapNotionalUsd);
     const qty = Math.max(0.01, Math.floor((notionalUsd / candidate.ltp) * 10000) / 10000);
     const actualMarginInr = Math.round(((qty * candidate.ltp * usdInrRate) / leverage) * 100) / 100;
-
-    const isReplay = Boolean((account as any).__isReplay);
-    const atrFloorTpPct = isReplay ? (sig.atr * adaptiveTpMult) / Math.max(1, candidate.ltp) : (0.00055 * (adaptiveTpMult / 0.65));
-    const atrFloorSlPct = isReplay ? (sig.atr * adaptiveSlMult) / Math.max(1, candidate.ltp) : (0.00080 * (adaptiveSlMult / 0.98));
-    const cfgTpPct = Math.max(0.0005, atrFloorTpPct, Number(account.target_profit_pct || 0.06) / 100);
-    const cfgSlPct = Math.max(0.0007, atrFloorSlPct, cfgTpPct * 1.20, Number(account.stop_loss_pct || 0.08) / 100);
 
     const stopLoss = Math.round((isBull ? candidate.ltp * (1 - cfgSlPct) : candidate.ltp * (1 + cfgSlPct)) * 100) / 100;
     const takeProfit = Math.round((isBull ? candidate.ltp * (1 + cfgTpPct) : candidate.ltp * (1 - cfgTpPct)) * 100) / 100;
@@ -1837,10 +1852,19 @@ export function evaluateDynamicExit(params: {
 
   // 2. Active profit-taking on reversal/exhaustion/momentum loss (no fixed TP needed)
   if (netUnrealizedInr >= minBookInr) {
+    const macd = calcMacd(closes);
+    const mNow = macd.hist[n - 1] ?? 0;
+    const mPrev = macd.hist[Math.max(0, n - 2)] ?? mNow;
+    const lastBody = n >= 2 ? Math.abs(candles[n - 1].close - candles[n - 1].open) : 0;
+    const prevBody = n >= 2 ? Math.abs(candles[n - 2].close - candles[n - 2].open) : lastBody;
+    const momentumDecelerating = prevBody > 0 && lastBody < prevBody * 0.55;
+
     if (isLong) {
       const strongBearReversal =
-        pat.bearishPatternScore >= 14 ||
+        pat.bearishPatternScore >= 12 ||
         pat.pressure === 'BUYING_EXHAUSTION' ||
+        pat.rejectionSignal === 'UPPER_REJECTION' ||
+        (mNow < mPrev && momentumDecelerating && rsi >= 62) ||
         (ema9 < ema21 && pat.pressure === 'STRONG_BEAR' && rsi < 48);
       if (strongBearReversal) {
         const tag = pat.bearishPatterns[0] || pat.pressure;
@@ -1853,8 +1877,10 @@ export function evaluateDynamicExit(params: {
       }
     } else {
       const strongBullReversal =
-        pat.bullishPatternScore >= 14 ||
+        pat.bullishPatternScore >= 12 ||
         pat.pressure === 'SELLING_EXHAUSTION' ||
+        pat.rejectionSignal === 'LOWER_REJECTION' ||
+        (mNow > mPrev && momentumDecelerating && rsi <= 38) ||
         (ema9 > ema21 && pat.pressure === 'STRONG_BULL' && rsi > 52);
       if (strongBullReversal) {
         const tag = pat.bullishPatterns[0] || pat.pressure;
@@ -1871,12 +1897,12 @@ export function evaluateDynamicExit(params: {
   // 3. Chandelier / ATR trailing stop-loss to protect profit while letting strong trends run
   if (favMove >= atr * 0.45 && netUnrealizedInr > 0) {
     if (isLong) {
-      const be = isCrypto ? entryPrice * 1.0004 : entryPrice + 0.5;
-      const trail = favMove >= atr * 0.9 ? livePrice - atr * 0.55 : be;
+      const be = isCrypto ? entryPrice * 1.0005 : entryPrice + 0.75;
+      const trail = favMove >= atr * 0.85 ? livePrice - atr * 0.50 : be;
       nextStopLoss = Math.max(nextStopLoss, Math.round(trail * 100) / 100);
     } else {
-      const be = isCrypto ? entryPrice * 0.9996 : Math.max(0.5, entryPrice - 0.5);
-      const trail = favMove >= atr * 0.9 ? livePrice + atr * 0.55 : be;
+      const be = isCrypto ? entryPrice * 0.9995 : Math.max(0.5, entryPrice - 0.75);
+      const trail = favMove >= atr * 0.85 ? livePrice + atr * 0.50 : be;
       nextStopLoss = Math.min(nextStopLoss, Math.round(trail * 100) / 100);
     }
     if (nextStopLoss !== currentStopLoss) {
@@ -1889,17 +1915,17 @@ export function evaluateDynamicExit(params: {
     }
   }
 
-  // 4. Thesis invalidation exit if held > 15 min and momentum clearly flipped against trade
+  // 4. Thesis invalidation exit if held >= 6 min and momentum clearly flipped against trade
   const heldMin = (nowMs - openedAtMs) / 60_000;
-  if (heldMin >= 15 && netUnrealizedInr < 0) {
+  if (heldMin >= 6 && netUnrealizedInr < 0) {
     const flippedAgainst = isLong
-      ? ema9 < ema21 && pat.bearishPatternScore >= 18 && rsi < 44
-      : ema9 > ema21 && pat.bullishPatternScore >= 18 && rsi > 56;
+      ? (ema9 < ema21 && pat.pressure === 'STRONG_BEAR' && rsi < 45) || pat.bearishPatternScore >= 18
+      : (ema9 > ema21 && pat.pressure === 'STRONG_BULL' && rsi > 55) || pat.bullishPatternScore >= 18;
     if (flippedAgainst) {
       return {
         action: 'EXIT_NOW',
         nextStopLoss,
-        reason: `Dynamic Exit: Thesis Invalidated (${pat.detectedPatterns[0] || 'Momentum Flip'})`,
+        reason: `Dynamic Exit: Thesis Invalidated (${pat.detectedPatterns[0] || pat.pressure})`,
         netUnrealizedInr,
       };
     }
