@@ -26,6 +26,7 @@ import {
   computeAllocatedBudget,
   computeSmartScalpSignal,
   computeV12Engine,
+  evaluateDynamicExit,
   evaluateSmartScalpTrade,
   STRATEGY_VERSION,
 } from "../_shared/quantEngine.ts";
@@ -426,10 +427,6 @@ Deno.serve(async (req: Request) => {
               closeReason = `Stop-Loss Triggered @ ${liveLtp}`;
             } else if (!isLong && liveLtp >= Number(pos.stop_loss)) {
               closeReason = `Stop-Loss Triggered @ ${liveLtp}`;
-            } else if (isLong && liveLtp >= Number(pos.take_profit)) {
-              closeReason = `Target Profit Hit @ ${liveLtp}`;
-            } else if (!isLong && liveLtp <= Number(pos.take_profit)) {
-              closeReason = `Target Profit Hit @ ${liveLtp}`;
             }
           }
 
@@ -517,9 +514,22 @@ Deno.serve(async (req: Request) => {
       const avail = Number(account.available_balance || 0);
       const invested = Number(account.invested_amount || 0);
       const initCap = Number(account.initial_capital || 100000);
+
+      // Single source of truth for Today's Realized P&L: sum closed positions since IST midnight (00:00:00+05:30)
+      const istTodayStartIso = new Date(`${indianSession.istDateStr}T00:00:00+05:30`).toISOString();
+      const { data: todayClosedRows } = await supabase
+        .from("positions")
+        .select("realized_pnl")
+        .eq("account_id", account.id)
+        .eq("status", "CLOSED")
+        .gte("closed_at", istTodayStartIso);
+      const todayRealizedFromLedger = Math.round(
+        (todayClosedRows || []).reduce((s: number, r: any) => s + Number(r.realized_pnl || 0), 0) * 100
+      ) / 100;
+
       const portfolioValue = Math.round((avail + invested + openUnrealizedInr) * 100) / 100;
       const overallPnl = Math.round((portfolioValue - initCap) * 100) / 100;
-      const todayPnl = Math.round((Number(account.today_realized_pnl || 0) + openUnrealizedInr) * 100) / 100;
+      const todayPnl = Math.round((todayRealizedFromLedger + openUnrealizedInr) * 100) / 100;
 
       const indexMeta: Record<string, { nearestExpiry: string; expiryDate: string; lotSize: number }> = {};
       await Promise.all(
@@ -547,7 +557,7 @@ Deno.serve(async (req: Request) => {
           invested_amount: invested,
           open_unrealized_pnl: Math.round(openUnrealizedInr * 100) / 100,
           today_pnl: todayPnl,
-          today_realized_pnl: Number(account.today_realized_pnl || 0),
+          today_realized_pnl: todayRealizedFromLedger,
           overall_pnl: overallPnl,
           realized_pnl: Number(account.realized_pnl || 0),
           total_charges_paid: Number(account.total_charges_paid || 0),
@@ -1412,7 +1422,8 @@ Deno.serve(async (req: Request) => {
           wins,
           losses: closed.length - wins,
           winRatePct: closed.length ? Math.round((wins / closed.length) * 1000) / 10 : 0,
-          netRealizedPnl: Math.round(closed.reduce((s: number, t: any) => s + Number(t.realized_pnl || 0), 0) * 100) / 100,
+          netRealizedPnl: Number(account?.realized_pnl || 0),
+          todayRealizedPnl: Number(account?.today_realized_pnl || 0),
           totalChargesPaid: Number(account?.total_charges_paid || 0),
         },
         closedTrades: closed,
@@ -1576,61 +1587,70 @@ Deno.serve(async (req: Request) => {
           if (isCrypto || isEquityInst) {
             const isLong = openPos.side === "BUY";
             const hitSl = isLong ? bar.low <= openPos.stopLoss : bar.high >= openPos.stopLoss;
-            const hitTp = isLong ? bar.high >= openPos.takeProfit : bar.low <= openPos.takeProfit;
-            const favorClose = isLong ? bar.close >= bar.open : bar.close <= bar.open;
             if (!isCrypto && hhmm >= 15 * 60 + 25) {
               exitPx = bar.close;
               exitReason = "Market Close Square-Off (15:25 IST)";
-            } else if (hitTp && (!hitSl || favorClose)) {
-              exitPx = openPos.takeProfit;
-              exitReason = `Target Profit Hit @ ${isCrypto ? "$" : "₹"}${openPos.takeProfit}`;
             } else if (hitSl) {
               exitPx = openPos.stopLoss;
               exitReason = `Stop-Loss Hit @ ${isCrypto ? "$" : "₹"}${openPos.stopLoss}`;
             } else {
-              // Two-stage profit protection: lock breakeven at +45% TP, trail +40% TP at +75% TP
-              const tpDist = Math.abs(openPos.takeProfit - openPos.entryPrice);
-              if (isLong) {
-                if (bar.high >= openPos.entryPrice + tpDist * 0.75) {
-                  openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + tpDist * 0.40) * 100) / 100);
-                } else if (bar.high >= openPos.entryPrice + tpDist * 0.45) {
-                  openPos.stopLoss = Math.max(openPos.stopLoss, openPos.entryPrice);
-                }
-              } else {
-                if (bar.low <= openPos.entryPrice - tpDist * 0.75) {
-                  openPos.stopLoss = Math.min(openPos.stopLoss, Math.round((openPos.entryPrice - tpDist * 0.40) * 100) / 100);
-                } else if (bar.low <= openPos.entryPrice - tpDist * 0.45) {
-                  openPos.stopLoss = Math.min(openPos.stopLoss, openPos.entryPrice);
-                }
+              const dyn = evaluateDynamicExit({
+                isLong,
+                entryPrice: openPos.entryPrice,
+                livePrice: bar.close,
+                currentStopLoss: openPos.stopLoss,
+                candles: sliceMain,
+                isCrypto,
+                qty: openPos.quantity,
+                usdInrRate,
+                openedAtMs: openPos.entryTime * 1000,
+                nowMs: bar.time * 1000,
+              });
+              openPos.stopLoss = dyn.nextStopLoss;
+              if (dyn.action === "EXIT_NOW") {
+                exitPx = bar.close;
+                exitReason = dyn.reason;
               }
             }
           } else {
             const isBullOpt = openPos.optionType === "CE" || openPos.side === "BUY";
-            const moveHi = isBullOpt ? bar.high - openPos.entrySpot : openPos.entrySpot - bar.low;
             const moveLo = isBullOpt ? bar.low - openPos.entrySpot : openPos.entrySpot - bar.high;
             const moveCl = isBullOpt ? bar.close - openPos.entrySpot : openPos.entrySpot - bar.close;
-            const optHi = Math.max(0.5, openPos.entryPrice + moveHi * delta);
             const optLo = Math.max(0.5, openPos.entryPrice + moveLo * delta);
             const optCl = Math.max(0.5, openPos.entryPrice + moveCl * delta);
-            const hitTp = optHi >= openPos.takeProfit;
             const hitSl = optLo <= openPos.stopLoss;
-            const favorClose = isBullOpt ? bar.close >= bar.open : bar.close <= bar.open;
 
             if (hhmm >= 15 * 60 + 25) {
               exitPx = optCl;
               exitReason = "Market Close Square-Off (15:25 IST)";
-            } else if (hitTp && (!hitSl || favorClose)) {
-              exitPx = openPos.takeProfit;
-              exitReason = `Target Profit Hit @ ₹${openPos.takeProfit}`;
             } else if (hitSl) {
               exitPx = openPos.stopLoss;
               exitReason = `Stop-Loss Hit @ ₹${openPos.stopLoss}`;
             } else {
-              const tpDist = openPos.takeProfit - openPos.entryPrice;
-              if (optHi >= openPos.entryPrice + tpDist * 0.75) {
-                openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + tpDist * 0.40) * 100) / 100);
-              } else if (optHi >= openPos.entryPrice + tpDist * 0.45) {
-                openPos.stopLoss = Math.max(openPos.stopLoss, Math.round((openPos.entryPrice + 0.5) * 100) / 100);
+              const dirSign = isBullOpt ? 1 : -1;
+              const sliceOpt = sliceMain.slice(-35).map((c) => {
+                const o = Math.max(0.5, openPos.entryPrice + (c.open - openPos.entrySpot) * dirSign * delta);
+                const h = Math.max(0.5, openPos.entryPrice + (c.high - openPos.entrySpot) * dirSign * delta);
+                const l = Math.max(0.5, openPos.entryPrice + (c.low - openPos.entrySpot) * dirSign * delta);
+                const cl = Math.max(0.5, openPos.entryPrice + (c.close - openPos.entrySpot) * dirSign * delta);
+                return { time: c.time, open: o, high: Math.max(o, h, l, cl), low: Math.min(o, h, l, cl), close: cl, volume: c.volume };
+              });
+              const dyn = evaluateDynamicExit({
+                isLong: true,
+                entryPrice: openPos.entryPrice,
+                livePrice: optCl,
+                currentStopLoss: openPos.stopLoss,
+                candles: sliceOpt,
+                isCrypto: false,
+                qty: openPos.quantity,
+                usdInrRate,
+                openedAtMs: openPos.entryTime * 1000,
+                nowMs: bar.time * 1000,
+              });
+              openPos.stopLoss = dyn.nextStopLoss;
+              if (dyn.action === "EXIT_NOW") {
+                exitPx = optCl;
+                exitReason = dyn.reason;
               }
             }
           }
