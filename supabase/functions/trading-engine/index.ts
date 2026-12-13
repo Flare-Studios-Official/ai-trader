@@ -26,6 +26,7 @@ import {
   STRATEGY_VERSION,
 } from "../_shared/quantEngine.ts";
 import { closePaperPosition, openPaperPosition, selectRealOptionCandidate } from "../_shared/paperBroker.ts";
+import { DEFAULT_POLICY, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
 
 async function refreshAllLiveQuotes(
   supabase: SupabaseClient,
@@ -156,35 +157,35 @@ async function refreshAllLiveQuotes(
   if (!qRes.ok) {
     angelError = qRes.error;
   } else {
-    for (const item of qRes.fetched) {
-      const key = `${item.exchange}:${item.symbolToken}`;
-      const meta = tokenMeta.get(key);
-      quoteByExchToken.set(key, item);
-      if (meta) {
-        quoteBySymbol.set(meta.symbol, item);
-        const hasValidPrice = Number(item.ltp) > 0;
-        cacheRows.push({
-          symbol: meta.symbol,
-          display_name: meta.displayName,
-          exchange: item.exchange,
-          token: String(item.symbolToken),
-          asset_type: meta.assetType,
-          ltp: item.ltp,
-          open_price: item.open,
-          high_price: item.high,
-          low_price: item.low,
-          close_price: item.close,
-          net_change: item.netChange,
-          percent_change: item.percentChange,
-          volume: item.tradeVolume || 0,
-          oi: item.opnInterest || 0,
-          feed_time: item.exchFeedTime || nowIso,
-          data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
-          source: "Angel One SmartAPI",
-          updated_at: nowIso,
-        });
+      for (const item of qRes.fetched) {
+        const key = `${item.exchange}:${item.symbolToken}`;
+        const meta = tokenMeta.get(key);
+        quoteByExchToken.set(key, item);
+        if (meta) {
+          quoteBySymbol.set(meta.symbol, item);
+          const hasValidPrice = Number(item.ltp) > 0;
+          cacheRows.push({
+            symbol: meta.symbol,
+            display_name: meta.displayName,
+            exchange: item.exchange,
+            token: String(item.symbolToken),
+            asset_type: meta.assetType,
+            ltp: item.ltp,
+            open_price: item.open,
+            high_price: item.high,
+            low_price: item.low,
+            close_price: item.close,
+            net_change: item.netChange,
+            percent_change: item.percentChange,
+            volume: item.tradeVolume || 0,
+            oi: item.opnInterest || 0,
+            feed_time: item.exchFeedTime || nowIso,
+            data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
+            source: "Angel One SmartAPI",
+            updated_at: nowIso,
+          });
+        }
       }
-    }
   }
 
   if (angelError) {
@@ -571,6 +572,43 @@ Deno.serve(async (req: Request) => {
             const latestSig = computeSmartScalpSignal(candles1m, liveSpotPx, candles5m);
             const sigTsIso = new Date().toISOString();
 
+            const oneHourAgoIso = new Date(Date.now() - 3600_000).toISOString();
+            const { data: recentClosedRows } = await supabase
+              .from("positions")
+              .select("side, realized_pnl, opened_at, closed_at")
+              .eq("account_id", account.id)
+              .eq("underlying", selected)
+              .eq("status", "CLOSED")
+              .gte("closed_at", oneHourAgoIso)
+              .order("closed_at", { ascending: true })
+              .limit(10);
+            const recentClosed = (recentClosedRows || []).map((r: any) => ({
+              view: (r.side === "SELL" || r.side === "BUY_PE" ? "SHORT" : "LONG") as "LONG" | "SHORT",
+              netInr: Number(r.realized_pnl || 0),
+              entryTimeSec: Math.floor(Date.parse(r.opened_at) / 1000),
+              exitTimeSec: Math.floor(Date.parse(r.closed_at) / 1000),
+            }));
+            const entryPolicy = evaluateEntryPolicy(
+              {
+                sig: latestSig,
+                minuteOfDay: istMinutes,
+                nowSec: Math.floor(Date.now() / 1000),
+                recent: recentClosed,
+                applySessionWindow: !isCryptoSelected,
+              },
+              DEFAULT_POLICY
+            );
+            const effectiveSignal: "BUY" | "SELL" | "HOLD" =
+              entryPolicy.direction === "WAIT" ? "HOLD" : entryPolicy.direction;
+            const effectiveReason =
+              entryPolicy.direction === "WAIT" && latestSig.signal !== "HOLD"
+                ? `WAIT (Entry Policy): ${entryPolicy.blockers.join("; ")}`
+                : latestSig.decisionReason;
+            const effectiveWarnings =
+              entryPolicy.direction === "WAIT" && latestSig.signal !== "HOLD"
+                ? [...latestSig.warnings, ...entryPolicy.blockers]
+                : latestSig.warnings;
+
             const { data: prevScanRow } = await supabase
               .from("system_kv")
               .select("value")
@@ -590,16 +628,18 @@ Deno.serve(async (req: Request) => {
                 barTime: latestSig.barTime,
                 trendDir: latestSig.trendDir,
                 marketTrend: latestSig.marketTrend,
-                signal: latestSig.signal,
+                signal: effectiveSignal,
                 buyScore: latestSig.buyScore,
                 sellScore: latestSig.sellScore,
                 rsi: latestSig.rsi,
                 chopIndex: latestSig.chopIndex,
                 adx: latestSig.adx,
+                ai_policy_blockers: entryPolicy.blockers,
+                ai_policy_reasons: entryPolicy.reasons,
                 atr: latestSig.atr,
                 fuelState: latestSig.fuelState,
                 closePrice: latestSig.closePrice,
-                decisionReason: latestSig.decisionReason,
+                decisionReason: effectiveReason,
                 waitingFreshAfterActivation: false,
                 last_signal_log_ms: shouldLogHoldOrReject ? Date.now() : prevSignalLoggedAt,
                 updated_at: sigTsIso,
@@ -607,7 +647,7 @@ Deno.serve(async (req: Request) => {
               updated_at: sigTsIso,
             });
 
-            if (latestSig.signal === "HOLD") {
+            if (effectiveSignal === "HOLD") {
               workerStatus = `HOLD_${selected} (${latestSig.marketTrend}, BUY ${latestSig.buyScore} / SELL ${latestSig.sellScore})`;
               if (shouldLogHoldOrReject) {
                 await supabase.from("ai_signals").insert({
@@ -626,16 +666,16 @@ Deno.serve(async (req: Request) => {
                   adx: latestSig.adx,
                   ai_decision: "WAITING",
                   ai_score: latestSig.confidence,
-                  ai_reason: latestSig.decisionReason,
+                  ai_reason: effectiveReason,
                   ai_breakdown: {
                     ...latestSig.breakdown,
                     marketTrend: latestSig.marketTrend,
                     buyScore: latestSig.buyScore,
                     sellScore: latestSig.sellScore,
-                    warnings: latestSig.warnings,
+                    warnings: effectiveWarnings,
                   },
                   risk_status: "NO_SETUP",
-                  risk_reason: latestSig.warnings.join("; ") || "Waiting for high-conviction setup",
+                  risk_reason: effectiveWarnings.join("; ") || "Waiting for high-conviction setup",
                   executed: false,
                   position_id: null,
                   data_source: dataSrcLabel,
