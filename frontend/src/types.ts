@@ -296,39 +296,60 @@ export interface ChartTabSpec {
 }
 
 export interface ReplayTradeItem {
-  symbol: string;
-  underlying: string;
-  optionType: string;
-  side: string;
-  quantity: number;
-  lotSize: number;
+  // New replayEngine.ts fields
+  contractKey?: string;
+  label?: string;
+  view?: 'LONG' | 'SHORT';
+  posDir?: 'LONG' | 'SHORT';
+  qty?: number;
+  unitsPerLot?: number;
+  entryPx?: number;
+  exitPx?: number;
+  initialStop?: number;
+  grossInr?: number;
+  regime?: string;
+  entryReasons?: string[];
+  barsHeld?: number;
+  // Legacy fields (backward compatibility with SYNTHETIC_LEGACY rows)
+  symbol?: string;
+  underlying?: string;
+  optionType?: string;
+  side?: string;
+  quantity?: number;
+  lotSize?: number;
   entryTime: number;
   exitTime: number;
-  entrySpot: number;
-  entryPrice: number;
-  exitPrice: number;
-  investedInr: number;
+  entrySpot?: number;
+  entryPrice?: number;
+  exitPrice?: number;
+  investedInr?: number;
   entryCharges: number;
   exitCharges: number;
   netPnlInr: number;
-  stopLoss: number;
-  takeProfit: number;
-  aiScore: number;
-  entryReason: string;
+  stopLoss?: number;
+  takeProfit?: number;
+  aiScore?: number;
+  entryReason?: string;
   exitReason: string;
 }
 
 export interface ReplaySignalItem {
-  barTime: number;
-  signal: 'BUY' | 'SELL' | 'HOLD';
-  decision: 'APPROVED' | 'REJECTED' | 'WAITING';
+  // New replayHandler.ts fields
+  time?: string;
+  decision: 'BUY' | 'SELL' | 'WAIT' | 'APPROVED' | 'REJECTED' | 'WAITING';
+  regime?: string;
+  reasons?: string[];
+  blockers?: string[];
+  // Legacy fields
+  barTime?: number;
+  signal?: 'BUY' | 'SELL' | 'HOLD';
   trend?: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
   buyScore?: number;
   sellScore?: number;
-  score: number;
-  reason: string;
-  spotPrice: number;
-  contract: string;
+  score?: number;
+  reason?: string;
+  spotPrice?: number;
+  contract?: string;
   entryPrice?: number;
   stopLoss?: number;
   takeProfit?: number;
@@ -356,6 +377,14 @@ export interface ReplaySession {
   trades_json: ReplayTradeItem[];
   signals_json: ReplaySignalItem[];
   created_at: string;
+  replay_mode?: 'REAL_OPTIONS' | 'REAL_SPOT' | 'SYNTHETIC_LEGACY' | 'LEGACY_UNVERIFIED' | string;
+  engine_version?: string;
+  data_source?: string;
+  contract_symbol?: string;
+  contract_token?: string;
+  contract_expiry?: string | null;
+  data_quality?: Record<string, any>;
+  assumptions?: Record<string, any>;
 }
 
 export interface HistoricalCandlesResponse {
@@ -364,10 +393,11 @@ export interface HistoricalCandlesResponse {
   symbol: string;
   displayName?: string;
   exchange?: string;
-  date?: string;
-  timeframe?: string;
-  sessionStartSec?: number;
-  sessionEndSec?: number;
+  token?: string;
+  date: string;
+  timeframe: string;
+  sessionStartSec: number;
+  sessionEndSec: number;
   candles: CandlePoint[];
   sessionCandlesCount?: number;
   source?: string;
