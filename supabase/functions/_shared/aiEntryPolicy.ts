@@ -67,6 +67,52 @@ export const DEFAULT_POLICY: PolicyConfig = {
   sessionEndMin: 14 * 60 + 45,
 };
 
+/**
+ * Adaptive strategy selection by detected market regime.
+ * Keeps overtrading/cooldown guards intact while tuning conviction, extension, and breakout filters.
+ */
+export function selectRegimePolicy(regime: string): PolicyConfig {
+  switch (regime) {
+    case "STRONG_BULL":
+    case "STRONG_BEAR":
+      return {
+        ...DEFAULT_POLICY,
+        minWinnerScore: 70,
+        minMargin: 16,
+        maxExtensionAtr: 1.25,
+        minBreakoutBody: 0.52,
+      };
+    case "POSSIBLE_REVERSAL":
+      return {
+        ...DEFAULT_POLICY,
+        minWinnerScore: 76,
+        minMargin: 18,
+        maxExtensionAtr: 1.0,
+        minBreakoutBody: 0.60,
+      };
+    case "HIGH_VOLATILITY":
+      return {
+        ...DEFAULT_POLICY,
+        minWinnerScore: 76,
+        minMargin: 18,
+        maxExtensionAtr: 0.95,
+        minBreakoutBody: 0.62,
+        minBreakoutVolRatio: 1.2,
+      };
+    case "WEAK_BULL":
+    case "WEAK_BEAR":
+    case "LOW_VOLATILITY":
+      return {
+        ...DEFAULT_POLICY,
+        minWinnerScore: 78,
+        minMargin: 20,
+        maxExtensionAtr: 0.95,
+      };
+    default:
+      return DEFAULT_POLICY;
+  }
+}
+
 export interface PolicyInput {
   sig: PolicySignal;
   minuteOfDay: number;
@@ -98,6 +144,15 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
   const margin = winner - loser;
 
   if (sig.signal === "HOLD") blockers.push(`Engine HOLD [${sig.marketRegime}]`);
+  if (
+    sig.marketRegime === "SIDEWAYS" ||
+    sig.marketRegime === "UNCERTAIN" ||
+    sig.marketRegime === "WEAK_BULL" ||
+    sig.marketRegime === "WEAK_BEAR" ||
+    sig.marketRegime === "LOW_VOLATILITY"
+  ) {
+    blockers.push(`Regime ${sig.marketRegime} not suitable for entry (need strong trend or confirmed breakout/reversal)`);
+  }
   if (sig.signal !== "HOLD" && sig.signal !== side) blockers.push("Engine and policy disagree on direction");
 
   if (winner < cfg.minWinnerScore) blockers.push(`Winner ${side} score ${winner} below ${cfg.minWinnerScore}`);
