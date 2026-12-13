@@ -1,20 +1,14 @@
 import { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { CORE_INDICES, fetchAngelQuotes, fetchUpcomingExpiries, AngelQuoteItem } from "./angelOne.ts";
 import { AICandidateContract, AIBrainEvaluation, V12State, computeAllocatedBudget, STRATEGY_VERSION } from "./quantEngine.ts";
+import { calcCharges } from "./replayCharges.ts";
 
-export function calcIndianFnOCharges(turnover: number, isBuy: boolean): number {
-  const brokerage = 20.0;
-  const stt = isBuy ? 0 : turnover * 0.001;
-  const exchange = turnover * 0.0005;
-  const gst = (brokerage + exchange) * 0.18;
-  const sebi = turnover * (10 / 10000000);
-  const stamp = isBuy ? turnover * 0.00003 : 0;
-  return Math.round((brokerage + stt + exchange + gst + sebi + stamp) * 100) / 100;
+export function calcIndianFnOCharges(turnover: number, isBuy: boolean, isEquity = false): number {
+  return calcCharges(isEquity ? "NSE_EQUITY_INTRADAY" : "NFO_OPTIONS", isBuy ? "BUY" : "SELL", turnover).total;
 }
 
-export function calcCryptoFee(_turnoverInr: number): number {
-  // Flat ₹20 paper brokerage per order (matching cb5cfeb fast-scalp fee structure)
-  return 20.0;
+export function calcCryptoFee(turnoverInr: number, isBuy = true): number {
+  return calcCharges("CRYPTO_SPOT", isBuy ? "BUY" : "SELL", turnoverInr).total;
 }
 
 export async function selectRealOptionCandidate(
@@ -151,9 +145,10 @@ export async function openPaperPosition(
     ? Math.round(aiEval.investedInr * 100) / 100
     : notionalInr;
 
+  const isEquity = candidate.optionType === "EQ";
   const entryCharges = isCrypto
-    ? calcCryptoFee(investedInr)
-    : calcIndianFnOCharges(investedInr, true);
+    ? calcCryptoFee(notionalInr, true)
+    : calcIndianFnOCharges(investedInr, true, isEquity);
 
   const avail = Number(account.available_balance || 0);
   if (avail < investedInr + entryCharges) {
@@ -170,7 +165,7 @@ export async function openPaperPosition(
     underlying,
     instrument_token: candidate.token,
     exchange: candidate.exchange,
-    asset_type: isCrypto ? "CRYPTO_SPOT" : "INDEX_F_AND_O",
+    asset_type: isCrypto ? "CRYPTO_SPOT" : isEquity ? "EQUITY_SPOT" : "INDEX_F_AND_O",
     option_type: candidate.optionType === "CE" || candidate.optionType === "PE" ? candidate.optionType : null,
     strike_price: candidate.strikePrice > 0 ? candidate.strikePrice : null,
     expiry_date: candidate.expiryDate || null,
@@ -222,16 +217,18 @@ export async function openPaperPosition(
 
   const { error: recErr } = await supabase.rpc("reconcile_paper_account", { p_account_id: account.id });
   if (recErr) {
-    const newAvail = Math.round((avail - investedInr - entryCharges) * 100) / 100;
-    const newInv = Math.round((Number(account.invested_amount || 0) + investedInr) * 100) / 100;
-    const newCharges = Math.round((Number(account.total_charges_paid || 0) + entryCharges) * 100) / 100;
+    const { data: freshAcc } = await supabase.from("paper_account").select("*").eq("id", account.id).single();
+    const baseAvail = Number(freshAcc?.available_balance ?? avail);
+    const baseInv = Number(freshAcc?.invested_amount ?? account.invested_amount ?? 0);
+    const baseCharges = Number(freshAcc?.total_charges_paid ?? account.total_charges_paid ?? 0);
+    const baseTrades = Number(freshAcc?.today_trades_count ?? account.today_trades_count ?? 0);
     await supabase
       .from("paper_account")
       .update({
-        available_balance: newAvail,
-        invested_amount: newInv,
-        total_charges_paid: newCharges,
-        today_trades_count: Number(account.today_trades_count || 0) + 1,
+        available_balance: Math.round((baseAvail - investedInr - entryCharges) * 100) / 100,
+        invested_amount: Math.round((baseInv + investedInr) * 100) / 100,
+        total_charges_paid: Math.round((baseCharges + entryCharges) * 100) / 100,
+        today_trades_count: baseTrades + 1,
         updated_at: nowIso,
       })
       .eq("id", account.id);
@@ -260,7 +257,8 @@ export async function closePaperPosition(
 
   const grossPnlInr = (isLongContract ? filledExit - entryPx : entryPx - filledExit) * qty * mult;
   const exitTurnoverInr = filledExit * qty * mult;
-  const exitCharges = isCrypto ? calcCryptoFee(exitTurnoverInr) : calcIndianFnOCharges(exitTurnoverInr, false);
+  const isEquityPos = pos.asset_type === "EQUITY_SPOT" || (!pos.option_type && !isCrypto);
+  const exitCharges = isCrypto ? calcCryptoFee(exitTurnoverInr, false) : calcIndianFnOCharges(exitTurnoverInr, false, isEquityPos);
   const entryCharges = Number(pos.entry_charges || 0);
   const netRealizedInr = Math.round((grossPnlInr - entryCharges - exitCharges) * 100) / 100;
 
