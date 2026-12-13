@@ -26,7 +26,7 @@ import {
   sessionBoundsSec,
 } from "../_shared/historicalOptions.ts";
 import type { OptionContract, SeriesQuality } from "../_shared/historicalOptions.ts";
-import { DEFAULT_POLICY, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
+import { selectRegimePolicy, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
 
 export const ENGINE_VERSION = `replay_engine_v1 (${STRATEGY_VERSION})`;
 const IST_MS = 19800 * 1000;
@@ -92,7 +92,7 @@ function decideFromHistory(
   const sig = computeSmartScalpSignal(history as CandleBar[], bar.close, slice15);
   const pol = evaluateEntryPolicy(
     { sig, minuteOfDay: minuteOfDayOf(bar.time), nowSec: bar.time, recent, applySessionWindow },
-    DEFAULT_POLICY
+    selectRegimePolicy(sig.marketRegime)
   );
   if (log.length < SIGNAL_LOG_CAP) {
     log.push({
@@ -123,7 +123,8 @@ function exitFromDynamic(
   p: PositionView,
   isCrypto: boolean,
   fx: number,
-  tfSec: number
+  tfSec: number,
+  chargeSegment: "NFO_OPTIONS" | "NSE_EQUITY_INTRADAY" | "CRYPTO_SPOT"
 ): ExitDecision {
   const ed = evaluateDynamicExit({
     isLong: p.posDir === "LONG",
@@ -137,6 +138,7 @@ function exitFromDynamic(
     openedAtMs: p.entryTimeSec * 1000,
     nowMs: contractBars[k].time * 1000,
     timeframeMin: Math.max(1, Math.round(tfSec / 60)),
+    chargeSegment,
   });
   if (ed.action === "EXIT_NOW") return { action: "EXIT", reason: ed.reason };
   if (ed.action === "PROTECT_PROFIT") return { action: "TRAIL", nextStop: ed.nextStopLoss, reason: ed.reason };
@@ -222,7 +224,6 @@ export async function handleReplayRun(
   if (!account) return jsonResponse({ ok: false, error: "Account not found" }, 404);
   const risk = buildRisk(account, body);
 
-  // ---------- Bitcoin (24/7 spot) ----------
   if (isCrypto) {
     const [main, m15] = await Promise.all([
       fetchBitcoinHistoricalCandlesForDate(dateYmd, tf),
@@ -243,13 +244,11 @@ export async function handleReplayRun(
     });
   }
 
-  // ---------- Index options ----------
   const core = CORE_INDICES[symbol];
   if (core) {
     return runIndexOptionReplay({ supabase, account, risk, symbol, core, dateYmd, tf, tfSec });
   }
 
-  // ---------- Cash equities (spot) ----------
   const spec = await resolveSpec(symbol);
   if (!spec) return jsonResponse({ ok: false, error: `Unknown instrument '${symbol}'` }, 404);
   if (spec.instrumenttype !== "EQ") {
@@ -310,7 +309,7 @@ async function runSpotReplay(a: {
     allowFractional: isCrypto,
     maxLots: isCrypto ? 1e9 : 1e7,
     tick: isCrypto ? 0.01 : 0.05,
-    stopAtrMult: 1.5,
+    stopAtrMult: 2.2,
     minStopTicks: 10,
     cooldownBarsAfterLoss: 6,
     cooldownBarsAfterWin: 2,
@@ -334,7 +333,7 @@ async function runSpotReplay(a: {
     decide: (_i, history, ctx) => decideFromHistory(history, a.tfSec, a.htf15, ctx.recentClosed, signals, !isCrypto),
     selectContract: () => ({ key: "SPOT", label: a.displaySymbol }),
     ensureSeries: async (): Promise<SeriesResult> => ({ ok: true, bars: main.candles, unitsPerLot: 1 }),
-    exitDecide: ({ contractBars, k, position }) => exitFromDynamic(contractBars, k, position, isCrypto, fx, a.tfSec),
+    exitDecide: ({ contractBars, k, position }) => exitFromDynamic(contractBars, k, position, isCrypto, fx, a.tfSec, chargeSegment),
   };
 
   const result = await runReplay(main.candles, cfg, hooks);
@@ -374,7 +373,7 @@ async function runSpotReplay(a: {
       charge_segment: chargeSegment,
       stop_method: `mean true range (14 bars) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (40 crypto / 160 other)",
+      dynamic_exit_charge_estimate: `Segment-aware round-trip estimate via replayCharges (${chargeSegment})`,
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
@@ -440,7 +439,6 @@ async function runIndexOptionReplay(a: {
     return rec;
   }
 
-  // Probe: the ATM CE and PE contracts for the session open must both be real and usable.
   const probeAtm = Math.round(sessionCandles[0].open / step) * step;
   const probeCE = await loadOption("CE", probeAtm);
   const probePE = await loadOption("PE", probeAtm);
@@ -469,7 +467,7 @@ async function runIndexOptionReplay(a: {
     allowFractional: false,
     maxLots: MAX_LOTS_INDEX,
     tick: 0.05,
-    stopAtrMult: 1.5,
+    stopAtrMult: 2.2,
     minStopTicks: 8,
     cooldownBarsAfterLoss: 6,
     cooldownBarsAfterWin: 2,
@@ -504,7 +502,7 @@ async function runIndexOptionReplay(a: {
       if (!rec.ok) return { ok: false, reason: `${rec.code}: ${rec.reason}` };
       return { ok: true, bars: rec.bars, unitsPerLot: rec.unitsPerLot };
     },
-    exitDecide: ({ contractBars, k, position }) => exitFromDynamic(contractBars, k, position, false, 1, tfSec),
+    exitDecide: ({ contractBars, k, position }) => exitFromDynamic(contractBars, k, position, false, 1, tfSec, "NFO_OPTIONS"),
   };
 
   const result = await runReplay(main.candles as Bar[], cfg, hooks);
@@ -560,7 +558,7 @@ async function runIndexOptionReplay(a: {
       contract_selection: "ATM strike at closed decision bar; CE for LONG view, PE for SHORT view; expiry = earliest expiry on or after trade date (as-of-date, from instrument_master)",
       stop_method: `mean true range of the OPTION series (14 bars, minimum 4) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market of the option close at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (160 INR)",
+      dynamic_exit_charge_estimate: "Segment-aware round-trip estimate via replayCharges (NFO_OPTIONS)",
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
