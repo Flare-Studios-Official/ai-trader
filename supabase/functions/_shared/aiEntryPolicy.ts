@@ -1,0 +1,185 @@
+// AI entry policy layered on top of computeSmartScalpSignal().
+//
+// This does NOT raise scores or confidence. It makes the entry decision stricter and more explicit:
+//  1. Direction: the higher score wins only with a minimum score AND a minimum edge over the other side.
+//  2. Confirmation: the winning side must be supported by at least 3 of 4 independent indicators
+//     (EMA9 vs EMA21, MACD histogram sign, close vs VWAP, RSI side of 50).
+//  3. Chasing: an entry more than maxExtensionAtr ATR away from EMA9 is WAIT, unless it is a
+//     confirmed breakout with a strong body and volume.
+//  4. False breakouts: a breakout needs body and volume confirmation or it is WAIT.
+//  5. Blow-off: a very large range bar in high volatility is WAIT.
+//  6. Structure: no BUY into a lower-high staircase, no SELL into a higher-low staircase.
+//  7. Overtrading: a cap on entries per 30 minutes, a cooldown after a loss, and no re-entry in the
+//     same direction shortly after a loss unless new structure has formed.
+//
+// Every blocker is returned as text, so the decision is explainable.
+
+export interface PolicySignal {
+  signal: "BUY" | "SELL" | "HOLD";
+  buyScore: number;
+  sellScore: number;
+  marketRegime: string;
+  marketTrend: "BULLISH" | "BEARISH" | "SIDEWAYS";
+  adx: number;
+  chopIndex: number;
+  ema9: number;
+  ema21: number;
+  vwap: number;
+  macdHist: number;
+  rsi: number;
+  atr: number;
+  closePrice: number;
+  volRatio: number;
+  rangeExpansion: number;
+  bodyRatio: number;
+  patternText: string;
+  higherLowStaircase: boolean;
+  lowerHighStaircase: boolean;
+  hittingWall: boolean;
+  isExhausted: boolean;
+  decisionReason: string;
+  warnings: string[];
+}
+
+export interface PolicyConfig {
+  minWinnerScore: number;
+  minMargin: number;
+  maxExtensionAtr: number;
+  minBreakoutBody: number;
+  minBreakoutVolRatio: number;
+  maxEntriesPer30m: number;
+  cooldownSecAfterLoss: number;
+  repeatLossWindowSec: number;
+  sessionStartMin: number;
+  sessionEndMin: number;
+}
+
+export const DEFAULT_POLICY: PolicyConfig = {
+  minWinnerScore: 70,
+  minMargin: 15,
+  maxExtensionAtr: 1.2,
+  minBreakoutBody: 0.55,
+  minBreakoutVolRatio: 1.0,
+  maxEntriesPer30m: 3,
+  cooldownSecAfterLoss: 15 * 60,
+  repeatLossWindowSec: 30 * 60,
+  sessionStartMin: 9 * 60 + 25,
+  sessionEndMin: 14 * 60 + 45,
+};
+
+export interface PolicyInput {
+  sig: PolicySignal;
+  minuteOfDay: number;
+  nowSec: number;
+  recent: Array<{ view: "LONG" | "SHORT"; netInr: number; entryTimeSec: number; exitTimeSec: number }>;
+  /** Set true for spot instruments that are checked elsewhere. Liquidity is enforced in the engine. */
+  applySessionWindow: boolean;
+}
+
+export interface PolicyDecision {
+  direction: "BUY" | "SELL" | "WAIT";
+  score: number;
+  margin: number;
+  regime: string;
+  confirmations: number;
+  reasons: string[];
+  blockers: string[];
+}
+
+export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFAULT_POLICY): PolicyDecision {
+  const { sig } = input;
+  const blockers: string[] = [];
+  const reasons: string[] = [];
+
+  const up = sig.buyScore >= sig.sellScore;
+  const side: "BUY" | "SELL" = up ? "BUY" : "SELL";
+  const winner = up ? sig.buyScore : sig.sellScore;
+  const loser = up ? sig.sellScore : sig.buyScore;
+  const margin = winner - loser;
+
+  if (sig.signal === "HOLD") blockers.push(`Engine HOLD [${sig.marketRegime}]`);
+  if (sig.signal !== "HOLD" && sig.signal !== side) blockers.push("Engine and policy disagree on direction");
+
+  if (winner < cfg.minWinnerScore) blockers.push(`Winner ${side} score ${winner} below ${cfg.minWinnerScore}`);
+  if (margin < cfg.minMargin) blockers.push(`Edge ${margin} points is below ${cfg.minMargin} (no clear winner)`);
+  else reasons.push(`${side} leads by ${margin} points (${winner} vs ${loser})`);
+
+  // 2. Confirmation from independent indicators.
+  const checks = [
+    { name: "EMA9/21", ok: up ? sig.ema9 > sig.ema21 : sig.ema9 < sig.ema21 },
+    { name: "MACD histogram", ok: up ? sig.macdHist > 0 : sig.macdHist < 0 },
+    { name: "VWAP side", ok: up ? sig.closePrice >= sig.vwap : sig.closePrice <= sig.vwap },
+    { name: "RSI side of 50", ok: up ? sig.rsi >= 50 : sig.rsi <= 50 },
+  ];
+  const confirmations = checks.filter((c) => c.ok).length;
+  if (confirmations < 3) {
+    blockers.push(`Only ${confirmations}/4 indicators confirm ${side} (need 3): ${checks.filter((c) => !c.ok).map((c) => c.name).join(", ")} disagree`);
+  } else {
+    reasons.push(`${confirmations}/4 indicators confirm ${side}`);
+  }
+
+  // 3. Chase / extension.
+  const pattern = sig.patternText.toLowerCase();
+  const isBreakout = pattern.includes("breakout") || pattern.includes("breakdown");
+  const extensionAtr = sig.atr > 0 ? Math.abs(sig.closePrice - sig.ema9) / sig.atr : 0;
+  if (extensionAtr > cfg.maxExtensionAtr && !isBreakout) {
+    blockers.push(`Chasing: price ${extensionAtr.toFixed(2)} ATR from EMA9 (limit ${cfg.maxExtensionAtr}); wait for pullback`);
+  } else if (extensionAtr <= cfg.maxExtensionAtr) {
+    reasons.push(`Entry ${extensionAtr.toFixed(2)} ATR from EMA9 (not extended)`);
+  }
+
+  // 4. Breakout quality.
+  if (isBreakout) {
+    if (sig.bodyRatio < cfg.minBreakoutBody) {
+      blockers.push(`Breakout body ${Math.round(sig.bodyRatio * 100)}% below ${Math.round(cfg.minBreakoutBody * 100)}% (likely false)`);
+    }
+    if (sig.volRatio < cfg.minBreakoutVolRatio) {
+      blockers.push(`Breakout volume ${sig.volRatio}x below ${cfg.minBreakoutVolRatio}x (likely false)`);
+    }
+    if (!blockers.some((b) => b.startsWith("Breakout"))) reasons.push(`Confirmed breakout (body ${Math.round(sig.bodyRatio * 100)}%, volume ${sig.volRatio}x)`);
+  }
+
+  // 5. Blow-off and exhaustion.
+  if (sig.marketRegime === "HIGH_VOLATILITY" && sig.rangeExpansion >= 2.5) {
+    blockers.push(`Blow-off bar: range ${sig.rangeExpansion}x in high volatility`);
+  }
+  if (sig.isExhausted) blockers.push("Trend exhausted (climax stretch)");
+  if (sig.hittingWall) blockers.push("Price is at a structural wall");
+
+  // 6. Structure.
+  if (up && sig.lowerHighStaircase) blockers.push("Lower-high staircase against BUY");
+  if (!up && sig.higherLowStaircase) blockers.push("Higher-low staircase against SELL");
+
+  // Session window.
+  if (input.applySessionWindow && (input.minuteOfDay < cfg.sessionStartMin || input.minuteOfDay > cfg.sessionEndMin)) {
+    blockers.push("Outside policy entry window");
+  }
+
+  // 7. Overtrading.
+  const recent30 = input.recent.filter((r) => input.nowSec - r.entryTimeSec <= 1800);
+  if (recent30.length >= cfg.maxEntriesPer30m) {
+    blockers.push(`Overtrading guard: ${recent30.length} entries in the last 30 minutes`);
+  }
+  const last = input.recent.length ? input.recent[input.recent.length - 1] : undefined;
+  const wantedView = up ? "LONG" : "SHORT";
+  if (last && last.netInr <= 0) {
+    const sinceExit = input.nowSec - last.exitTimeSec;
+    if (sinceExit < cfg.cooldownSecAfterLoss) {
+      blockers.push(`Post-loss cooldown: ${Math.ceil((cfg.cooldownSecAfterLoss - sinceExit) / 60)} min remaining`);
+    }
+    const newStructure = up ? sig.higherLowStaircase : sig.lowerHighStaircase;
+    if (last.view === wantedView && sinceExit < cfg.repeatLossWindowSec && !newStructure) {
+      blockers.push("Re-entry after a loss in the same direction without new structure");
+    }
+  }
+
+  return {
+    direction: blockers.length === 0 ? side : "WAIT",
+    score: winner,
+    margin,
+    regime: sig.marketRegime,
+    confirmations,
+    reasons,
+    blockers,
+  };
+}
