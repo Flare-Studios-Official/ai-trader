@@ -26,7 +26,7 @@ import {
   STRATEGY_VERSION,
 } from "../_shared/quantEngine.ts";
 import { closePaperPosition, openPaperPosition, selectRealOptionCandidate } from "../_shared/paperBroker.ts";
-import { DEFAULT_POLICY, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
+import { selectRegimePolicy, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
 
 async function refreshAllLiveQuotes(
   supabase: SupabaseClient,
@@ -262,6 +262,7 @@ async function evaluateAndUpdatePositions(
         ? await fetchBitcoinCandles("1m", 35)
         : await fetchAngelCandles(supabase, String(pos.exchange), String(pos.instrument_token), "1m", 10_000);
       const candles = cRes.ok ? cRes.candles : [];
+      const isEquityPos = pos.asset_type === "EQUITY_SPOT" || (!pos.option_type && !isCrypto);
       const dyn = evaluateDynamicExit({
         isLong,
         entryPrice: entryPx,
@@ -273,6 +274,7 @@ async function evaluateAndUpdatePositions(
         usdInrRate,
         openedAtMs: pos.opened_at ? Date.parse(pos.opened_at) : Date.now(),
         nowMs: Date.now(),
+        chargeSegment: isCrypto ? "CRYPTO_SPOT" : isEquityPos ? "NSE_EQUITY_INTRADAY" : "NFO_OPTIONS",
       });
       nextStopLoss = dyn.nextStopLoss;
       if (dyn.action === "EXIT_NOW") {
@@ -321,7 +323,6 @@ async function evaluateAndUpdatePositions(
       const livePx = isCrypto
         ? btcPrice || Number(pos.current_price)
         : Number(quoteByExchToken.get(`${pos.exchange}:${pos.instrument_token}`)?.ltp || pos.current_price);
-      // Close only if position is currently losing; protect profitable trades
       const isLong = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
       const isLosing = isLong ? livePx < Number(pos.entry_price) : livePx > Number(pos.entry_price);
       if (isLosing) {
@@ -489,7 +490,6 @@ Deno.serve(async (req: Request) => {
 
       const openCount = (currentOpen || []).length;
       const hasOpenForSelected = (currentOpen || []).some((p: any) => p.underlying === selected);
-      const maxDailyLoss = Math.abs(Number(account.max_daily_loss_amount || 0));
 
       if (!sessionCanEnter) {
         workerStatus = isCryptoSelected ? "WAITING_SESSION" : "NO_NEW_ENTRIES_NEAR_CLOSE";
@@ -596,7 +596,7 @@ Deno.serve(async (req: Request) => {
                 recent: recentClosed,
                 applySessionWindow: !isCryptoSelected,
               },
-              DEFAULT_POLICY
+              selectRegimePolicy(latestSig.marketRegime)
             );
             const effectiveSignal: "BUY" | "SELL" | "HOLD" =
               entryPolicy.direction === "WAIT" ? "HOLD" : entryPolicy.direction;
@@ -684,8 +684,6 @@ Deno.serve(async (req: Request) => {
                 });
               }
             } else {
-              // Duplicate-signal & post-loss guard (Freqtrade confirm_trade_entry + StoplossGuard):
-              // Block same-bar duplicates AND require stronger conviction (>=72) to re-enter same direction after a loss
               const { data: dupRow } = await supabase
                 .from("system_kv")
                 .select("value")
