@@ -52,6 +52,7 @@ interface Risk {
 interface SignalLogEntry {
   time: string;
   decision: "BUY" | "SELL" | "WAIT";
+  strategy: string;
   buyScore: number;
   sellScore: number;
   regime: string;
@@ -99,11 +100,12 @@ function decideFromHistory(
     log.push({
       time: new Date(bar.time * 1000).toISOString(),
       decision: pol.direction,
+      strategy: pol.setupType,
       buyScore: sig.buyScore,
       sellScore: sig.sellScore,
       regime: sig.marketRegime,
       trend: sig.marketTrend,
-      reasons: [...pol.reasons, sig.decisionReason],
+      reasons: [`Strategy: ${pol.setupType}`, ...pol.reasons, sig.decisionReason],
       blockers: pol.blockers,
       breakdown: sig.breakdown,
     });
@@ -113,7 +115,7 @@ function decideFromHistory(
     direction: pol.direction === "BUY" ? "LONG" : "SHORT",
     regime: sig.marketRegime,
     score: pol.score,
-    reasons: [...pol.reasons, sig.decisionReason],
+    reasons: [`Strategy: ${pol.setupType}`, ...pol.reasons, sig.decisionReason],
   };
 }
 
@@ -129,7 +131,7 @@ function exitFromDynamic(
 ): ExitDecision {
   const atr = meanTrueRange(contractBars, k, 14, 4);
   const takeProfit = Number.isFinite(atr) && atr > 0
-    ? (p.posDir === "LONG" ? p.entryPx + atr * 2.2 : p.entryPx - atr * 2.2)
+    ? (p.posDir === "LONG" ? p.entryPx + atr * 2.8 : p.entryPx - atr * 2.8)
     : 0;
   const ed = evaluateDynamicExit({
     isLong: p.posDir === "LONG",
@@ -318,7 +320,7 @@ async function runSpotReplay(a: {
     allowFractional: isCrypto,
     maxLots: isCrypto ? 1e9 : 1e7,
     tick: isCrypto ? 0.01 : 0.05,
-    stopAtrMult: 2.2,
+    stopAtrMult: 2.0,
     minStopTicks: 10,
     cooldownBarsAfterLoss: 6,
     cooldownBarsAfterWin: 2,
@@ -382,7 +384,7 @@ async function runSpotReplay(a: {
       charge_segment: chargeSegment,
       stop_method: `mean true range (14 bars) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (40 crypto / 160 other)",
+      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses segment-aware calcCharges",
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
@@ -477,7 +479,7 @@ async function runIndexOptionReplay(a: {
     allowFractional: false,
     maxLots: MAX_LOTS_INDEX,
     tick: 0.05,
-    stopAtrMult: 1.35,
+    stopAtrMult: 1.8,
     minStopTicks: 8,
     cooldownBarsAfterLoss: 6,
     cooldownBarsAfterWin: 2,
@@ -568,7 +570,7 @@ async function runIndexOptionReplay(a: {
       contract_selection: "ATM strike at closed decision bar; CE for LONG view, PE for SHORT view; expiry = earliest expiry on or after trade date (as-of-date, from instrument_master)",
       stop_method: `mean true range of the OPTION series (14 bars, minimum 4) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market of the option close at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (160 INR)",
+      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses segment-aware calcCharges",
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
