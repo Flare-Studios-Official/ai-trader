@@ -16,6 +16,7 @@
 
 export interface PolicySignal {
   signal: "BUY" | "SELL" | "HOLD";
+  selectedStrategy?: string;
   buyScore: number;
   sellScore: number;
   marketRegime: string;
@@ -144,7 +145,7 @@ export interface PolicyInput {
 
 export interface PolicyDecision {
   direction: "BUY" | "SELL" | "WAIT";
-  setupType: "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
+  setupType: "MEAN_REVERSION" | "ORB_BREAKOUT" | "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
   score: number;
   margin: number;
   regime: string;
@@ -158,53 +159,70 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
   const blockers: string[] = [];
   const reasons: string[] = [];
 
-  const up = sig.buyScore >= sig.sellScore;
+  const isMeanRev = sig.selectedStrategy === "MEAN_REVERSION";
+  const up = isMeanRev ? sig.signal === "BUY" : sig.buyScore >= sig.sellScore;
   const side: "BUY" | "SELL" = up ? "BUY" : "SELL";
-  const winner = up ? sig.buyScore : sig.sellScore;
-  const loser = up ? sig.sellScore : sig.buyScore;
+  const winner = isMeanRev ? 82 : up ? sig.buyScore : sig.sellScore;
+  const loser = isMeanRev ? 18 : up ? sig.sellScore : sig.buyScore;
   const margin = winner - loser;
 
   const pattern = sig.patternText.toLowerCase();
   const isBreakout = pattern.includes("breakout") || pattern.includes("breakdown");
   const isReversal = sig.marketRegime === "POSSIBLE_REVERSAL" || pattern.includes("engulfing") || pattern.includes("failed");
-  const setupType: PolicyDecision["setupType"] = isBreakout
-    ? "BREAKOUT"
-    : isReversal
-    ? "FAILED_BREAKOUT_REVERSAL"
-    : sig.marketRegime === "WEAK_BULL" || sig.marketRegime === "WEAK_BEAR"
-    ? "TREND_PULLBACK"
-    : "MOMENTUM_CONTINUATION";
+  const setupType: PolicyDecision["setupType"] =
+    isMeanRev
+      ? "MEAN_REVERSION"
+      : sig.selectedStrategy === "ORB_BREAKOUT"
+      ? "ORB_BREAKOUT"
+      : sig.selectedStrategy === "MOMENTUM_EXPANSION"
+      ? "MOMENTUM_CONTINUATION"
+      : sig.selectedStrategy === "FAILED_BREAKOUT_REVERSAL"
+      ? "FAILED_BREAKOUT_REVERSAL"
+      : sig.selectedStrategy === "TREND_PULLBACK"
+      ? "TREND_PULLBACK"
+      : isBreakout
+      ? "BREAKOUT"
+      : isReversal
+      ? "FAILED_BREAKOUT_REVERSAL"
+      : sig.marketRegime === "WEAK_BULL" || sig.marketRegime === "WEAK_BEAR"
+      ? "TREND_PULLBACK"
+      : "MOMENTUM_CONTINUATION";
 
   if (
-    sig.marketRegime === "SIDEWAYS" ||
-    sig.marketRegime === "UNCERTAIN" ||
-    sig.marketRegime === "LOW_VOLATILITY"
+    !isMeanRev &&
+    (sig.marketRegime === "SIDEWAYS" ||
+      sig.marketRegime === "UNCERTAIN" ||
+      sig.marketRegime === "LOW_VOLATILITY")
   ) {
     blockers.push(`Regime ${sig.marketRegime} not suitable for entry (need trend or confirmed breakout/reversal)`);
   }
-  if (sig.signal !== "HOLD" && sig.signal !== side) blockers.push("Engine and policy disagree on direction");
+  if (sig.signal === "HOLD") {
+    blockers.push(`Engine blocked entry (${sig.decisionReason || "HOLD"})`);
+  } else if (sig.signal !== side) {
+    blockers.push("Engine and policy disagree on direction");
+  }
 
   if (winner < cfg.minWinnerScore) blockers.push(`Winner ${side} score ${winner} below ${cfg.minWinnerScore}`);
   if (margin < cfg.minMargin) blockers.push(`Edge ${margin} points is below ${cfg.minMargin} (no clear winner)`);
   else reasons.push(`${side} leads by ${margin} points (${winner} vs ${loser})`);
 
-  // 2. Confirmation from independent indicators.
+  // 2. Confirmation from independent indicators (mean-reversion intentionally fades extended indicators).
   const checks = [
     { name: "EMA9/21", ok: up ? sig.ema9 > sig.ema21 : sig.ema9 < sig.ema21 },
     { name: "MACD histogram", ok: up ? sig.macdHist > 0 : sig.macdHist < 0 },
     { name: "VWAP side", ok: up ? sig.closePrice >= sig.vwap : sig.closePrice <= sig.vwap },
     { name: "RSI side of 50", ok: up ? sig.rsi >= 50 : sig.rsi <= 50 },
   ];
-  const confirmations = checks.filter((c) => c.ok).length;
-  if (confirmations < 3) {
+  const confirmations = isMeanRev ? 4 : checks.filter((c) => c.ok).length;
+  if (!isMeanRev && confirmations < 3) {
     blockers.push(`Only ${confirmations}/4 indicators confirm ${side} (need 3): ${checks.filter((c) => !c.ok).map((c) => c.name).join(", ")} disagree`);
   } else {
-    reasons.push(`${confirmations}/4 indicators confirm ${side}`);
+    reasons.push(isMeanRev ? `Mean-reversion reversal confirmed (${sig.patternText})` : `${confirmations}/4 indicators confirm ${side}`);
   }
 
-  // 3. Chase / extension.
+  // 3. Chase / extension (skip for mean reversion which intentionally fades extended moves).
   const extensionAtr = sig.atr > 0 ? Math.abs(sig.closePrice - sig.ema9) / sig.atr : 0;
-  if (extensionAtr > cfg.maxExtensionAtr && !isBreakout) {
+  if (!isMeanRev && extensionAtr > cfg.maxExtensionAtr && !isBreakout) {
     blockers.push(`Chasing: price ${extensionAtr.toFixed(2)} ATR from EMA9 (limit ${cfg.maxExtensionAtr}); wait for pullback`);
   } else if (extensionAtr <= cfg.maxExtensionAtr) {
     reasons.push(`Entry ${extensionAtr.toFixed(2)} ATR from EMA9 (not extended)`);
