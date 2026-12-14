@@ -79,7 +79,7 @@ test("Indian risk sizing rejects 1-lot option when risk exceeds 1% of ₹30,000 
     risk_per_trade_pct: 1,
   };
 
-  // instAtr = 40 * 0.5 = 20; slPts = 20 * 1.35 = 27; 1-lot risk = 27 * 75 + 60 = ₹2,085 > ₹300 * 1.15
+  // instAtr = 40 * 0.5 = 20; slPts = 20 * 1.85 = 37; 1-lot risk = 37 * 75 + 60 = ₹2,835 > ₹300 * 1.15
   const ev = evaluateSmartScalpTrade(sig as any, account, candidate, 86, false);
   assertEquals(ev.decision, "REJECTED", "must reject when 1 lot exceeds ₹300 risk budget");
   assert(ev.reason.includes("exceeds configured risk budget"), `reason should explain budget: ${ev.reason}`);
@@ -184,9 +184,10 @@ test("getRiskProfilePct maps CONSERVATIVE, MODERATE, and RESEARCH profiles", () 
   assertEquals(getRiskProfilePct(undefined), 1.0);
 });
 
-test("evaluateEntryPolicy qualifies WEAK_BULL as TREND_PULLBACK when confirmed", () => {
+test("evaluateEntryPolicy qualifies WEAK_BULL as TREND_PULLBACK when confirmed and never overrides HOLD", () => {
   const sig: PolicySignal = {
-    signal: "HOLD",
+    signal: "BUY",
+    selectedStrategy: "TREND_PULLBACK",
     buyScore: 74,
     sellScore: 26,
     marketRegime: "WEAK_BULL",
@@ -217,4 +218,10 @@ test("evaluateEntryPolicy qualifies WEAK_BULL as TREND_PULLBACK when confirmed",
   );
   assertEquals(decision.direction, "BUY", "confirmed WEAK_BULL should qualify BUY");
   assertEquals(decision.setupType, "TREND_PULLBACK");
+
+  const holdDecision = evaluateEntryPolicy(
+    { sig: { ...sig, signal: "HOLD" }, minuteOfDay: 650, nowSec: 1765000000, recent: [], applySessionWindow: true },
+    selectRegimePolicy("WEAK_BULL")
+  );
+  assertEquals(holdDecision.direction, "WAIT", "HOLD from engine must never be overridden");
 });
