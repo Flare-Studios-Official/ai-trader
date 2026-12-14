@@ -93,7 +93,7 @@ export async function selectRealOptionCandidate(
         exchange: spec.optionExch,
         optionType: optType,
         strikePrice: Number(row.strike),
-        expiryDate: String(row.expiry),
+        expiryDate: String(row.expiry_date || row.expiry),
         lotSize: Number(row.lotsize),
         ltp: Number(q.ltp),
         volume: Number(q.tradeVolume || 0),

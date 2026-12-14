@@ -79,7 +79,7 @@ export function selectRegimePolicy(regime: string): PolicyConfig {
         ...DEFAULT_POLICY,
         minWinnerScore: 70,
         minMargin: 16,
-        maxExtensionAtr: 1.25,
+        maxExtensionAtr: 0.90,
         minBreakoutBody: 0.52,
       };
     case "POSSIBLE_REVERSAL":

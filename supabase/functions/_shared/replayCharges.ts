@@ -51,14 +51,14 @@ export const CHARGE_RATES: Record<ChargeSegment, SegmentRates> = {
     cryptoPctPerSide: 0,
   },
   CRYPTO_SPOT: {
-    brokerageFlatInr: 0,
+    brokerageFlatInr: 20, // fixed ₹20 entry + ₹20 exit = ₹40 round-trip
     brokeragePctCap: 0,
     sttSellPct: 0,
     exchangePct: 0,
     sebiPct: 0,
     stampBuyPct: 0,
     gstPct: 0,
-    cryptoPctPerSide: 0.001,
+    cryptoPctPerSide: 0,
   },
 };
 
@@ -73,7 +73,7 @@ export function calcCharges(
   const t = Math.max(0, Number(turnoverInr) || 0);
   const r = rates[segment];
   if (segment === "CRYPTO_SPOT") {
-    const total = r2(t * r.cryptoPctPerSide);
+    const total = r2(r.brokerageFlatInr);
     return { total, brokerage: total, stt: 0, exchange: 0, sebi: 0, stamp: 0, gst: 0 };
   }
   const brokerage = r.brokeragePctCap > 0 ? Math.min(r.brokerageFlatInr, t * r.brokeragePctCap) : r.brokerageFlatInr;
