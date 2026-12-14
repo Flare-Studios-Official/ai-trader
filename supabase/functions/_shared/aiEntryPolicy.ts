@@ -54,11 +54,25 @@ export interface PolicyConfig {
   sessionEndMin: number;
 }
 
+export type RiskProfileName = "CONSERVATIVE" | "MODERATE" | "RESEARCH";
+
+export function getRiskProfilePct(profile?: string): number {
+  switch ((profile || "").toUpperCase()) {
+    case "RESEARCH":
+      return 2.0;
+    case "MODERATE":
+      return 1.5;
+    case "CONSERVATIVE":
+    default:
+      return 1.0;
+  }
+}
+
 export const DEFAULT_POLICY: PolicyConfig = {
-  minWinnerScore: 70,
-  minMargin: 15,
-  maxExtensionAtr: 1.2,
-  minBreakoutBody: 0.55,
+  minWinnerScore: 66,
+  minMargin: 12,
+  maxExtensionAtr: 1.1,
+  minBreakoutBody: 0.50,
   minBreakoutVolRatio: 1.0,
   maxEntriesPer30m: 3,
   cooldownSecAfterLoss: 15 * 60,
@@ -77,36 +91,42 @@ export function selectRegimePolicy(regime: string): PolicyConfig {
     case "STRONG_BEAR":
       return {
         ...DEFAULT_POLICY,
-        minWinnerScore: 70,
-        minMargin: 16,
-        maxExtensionAtr: 0.90,
-        minBreakoutBody: 0.52,
+        minWinnerScore: 66,
+        minMargin: 12,
+        maxExtensionAtr: 0.95,
+        minBreakoutBody: 0.48,
       };
     case "POSSIBLE_REVERSAL":
       return {
         ...DEFAULT_POLICY,
-        minWinnerScore: 76,
-        minMargin: 18,
+        minWinnerScore: 72,
+        minMargin: 14,
         maxExtensionAtr: 1.0,
-        minBreakoutBody: 0.60,
+        minBreakoutBody: 0.55,
       };
     case "HIGH_VOLATILITY":
       return {
         ...DEFAULT_POLICY,
-        minWinnerScore: 76,
-        minMargin: 18,
-        maxExtensionAtr: 0.95,
-        minBreakoutBody: 0.62,
-        minBreakoutVolRatio: 1.2,
+        minWinnerScore: 74,
+        minMargin: 16,
+        maxExtensionAtr: 0.90,
+        minBreakoutBody: 0.58,
+        minBreakoutVolRatio: 1.15,
       };
     case "WEAK_BULL":
     case "WEAK_BEAR":
+      return {
+        ...DEFAULT_POLICY,
+        minWinnerScore: 68,
+        minMargin: 14,
+        maxExtensionAtr: 0.85,
+      };
     case "LOW_VOLATILITY":
       return {
         ...DEFAULT_POLICY,
-        minWinnerScore: 78,
-        minMargin: 20,
-        maxExtensionAtr: 0.95,
+        minWinnerScore: 76,
+        minMargin: 18,
+        maxExtensionAtr: 0.85,
       };
     default:
       return DEFAULT_POLICY;
@@ -124,6 +144,7 @@ export interface PolicyInput {
 
 export interface PolicyDecision {
   direction: "BUY" | "SELL" | "WAIT";
+  setupType: "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
   score: number;
   margin: number;
   regime: string;
@@ -143,15 +164,23 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
   const loser = up ? sig.sellScore : sig.buyScore;
   const margin = winner - loser;
 
-  if (sig.signal === "HOLD") blockers.push(`Engine HOLD [${sig.marketRegime}]`);
+  const pattern = sig.patternText.toLowerCase();
+  const isBreakout = pattern.includes("breakout") || pattern.includes("breakdown");
+  const isReversal = sig.marketRegime === "POSSIBLE_REVERSAL" || pattern.includes("engulfing") || pattern.includes("failed");
+  const setupType: PolicyDecision["setupType"] = isBreakout
+    ? "BREAKOUT"
+    : isReversal
+    ? "FAILED_BREAKOUT_REVERSAL"
+    : sig.marketRegime === "WEAK_BULL" || sig.marketRegime === "WEAK_BEAR"
+    ? "TREND_PULLBACK"
+    : "MOMENTUM_CONTINUATION";
+
   if (
     sig.marketRegime === "SIDEWAYS" ||
     sig.marketRegime === "UNCERTAIN" ||
-    sig.marketRegime === "WEAK_BULL" ||
-    sig.marketRegime === "WEAK_BEAR" ||
     sig.marketRegime === "LOW_VOLATILITY"
   ) {
-    blockers.push(`Regime ${sig.marketRegime} not suitable for entry (need strong trend or confirmed breakout/reversal)`);
+    blockers.push(`Regime ${sig.marketRegime} not suitable for entry (need trend or confirmed breakout/reversal)`);
   }
   if (sig.signal !== "HOLD" && sig.signal !== side) blockers.push("Engine and policy disagree on direction");
 
@@ -174,8 +203,6 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
   }
 
   // 3. Chase / extension.
-  const pattern = sig.patternText.toLowerCase();
-  const isBreakout = pattern.includes("breakout") || pattern.includes("breakdown");
   const extensionAtr = sig.atr > 0 ? Math.abs(sig.closePrice - sig.ema9) / sig.atr : 0;
   if (extensionAtr > cfg.maxExtensionAtr && !isBreakout) {
     blockers.push(`Chasing: price ${extensionAtr.toFixed(2)} ATR from EMA9 (limit ${cfg.maxExtensionAtr}); wait for pullback`);
@@ -230,6 +257,7 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
 
   return {
     direction: blockers.length === 0 ? side : "WAIT",
+    setupType: blockers.length === 0 ? setupType : "NONE",
     score: winner,
     margin,
     regime: sig.marketRegime,

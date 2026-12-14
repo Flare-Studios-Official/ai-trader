@@ -26,7 +26,7 @@ import {
   sessionBoundsSec,
 } from "../_shared/historicalOptions.ts";
 import type { OptionContract, SeriesQuality } from "../_shared/historicalOptions.ts";
-import { selectRegimePolicy, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
+import { selectRegimePolicy, evaluateEntryPolicy, getRiskProfilePct } from "../_shared/aiEntryPolicy.ts";
 
 export const ENGINE_VERSION = `replay_engine_v1 (${STRATEGY_VERSION})`;
 const IST_MS = 19800 * 1000;
@@ -69,9 +69,10 @@ const refuse = (code: string, message: string, details: Record<string, unknown> 
 
 function buildRisk(account: any, body: any): Risk {
   const req = Number(body?.initial_capital);
+  const profilePct = body?.risk_profile ? getRiskProfilePct(String(body.risk_profile)) : Number(account.risk_per_trade_pct || 1);
   return {
     initialCapital: Number.isFinite(req) && req >= 10000 ? req : 30000,
-    riskPerTradePct: clamp(Number(account.risk_per_trade_pct || 1), 0.05, 5),
+    riskPerTradePct: clamp(profilePct, 0.05, 5),
     maxDailyLossInr: Math.max(100, Number(account.max_daily_loss_amount || 5000)),
     maxTradesPerDay: clamp(Math.round(Number(account.max_trades_per_day || 20)), 1, 100),
   };
@@ -476,7 +477,7 @@ async function runIndexOptionReplay(a: {
     allowFractional: false,
     maxLots: MAX_LOTS_INDEX,
     tick: 0.05,
-    stopAtrMult: 2.2,
+    stopAtrMult: 1.35,
     minStopTicks: 8,
     cooldownBarsAfterLoss: 6,
     cooldownBarsAfterWin: 2,

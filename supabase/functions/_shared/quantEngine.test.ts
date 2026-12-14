@@ -5,7 +5,7 @@ import {
   evaluateDynamicExit,
   type AICandidateContract,
 } from "./quantEngine.ts";
-import { evaluateEntryPolicy, selectRegimePolicy, type PolicySignal } from "./aiEntryPolicy.ts";
+import { evaluateEntryPolicy, getRiskProfilePct, selectRegimePolicy, type PolicySignal } from "./aiEntryPolicy.ts";
 import type { CandleBar } from "./angelOne.ts";
 
 function assert(cond: boolean, msg = "") {
@@ -175,4 +175,46 @@ test("computeSmartScalpSignal returns HOLD when fewer than 20 candles", () => {
   const s = computeSmartScalpSignal(bars, 100, []);
   assertEquals(s.signal, "HOLD");
   assertEquals(s.marketRegime, "UNCERTAIN");
+});
+
+test("getRiskProfilePct maps CONSERVATIVE, MODERATE, and RESEARCH profiles", () => {
+  assertEquals(getRiskProfilePct("CONSERVATIVE"), 1.0);
+  assertEquals(getRiskProfilePct("MODERATE"), 1.5);
+  assertEquals(getRiskProfilePct("RESEARCH"), 2.0);
+  assertEquals(getRiskProfilePct(undefined), 1.0);
+});
+
+test("evaluateEntryPolicy qualifies WEAK_BULL as TREND_PULLBACK when confirmed", () => {
+  const sig: PolicySignal = {
+    signal: "HOLD",
+    buyScore: 74,
+    sellScore: 26,
+    marketRegime: "WEAK_BULL",
+    marketTrend: "BULLISH",
+    adx: 24,
+    chopIndex: 48,
+    ema9: 25500,
+    ema21: 25460,
+    vwap: 25470,
+    macdHist: 2.5,
+    rsi: 57,
+    atr: 30,
+    closePrice: 25505,
+    volRatio: 1.2,
+    rangeExpansion: 1.05,
+    bodyRatio: 0.6,
+    patternText: "Pullback Continuation",
+    higherLowStaircase: true,
+    lowerHighStaircase: false,
+    hittingWall: false,
+    isExhausted: false,
+    decisionReason: "test weak bull",
+    warnings: [],
+  };
+  const decision = evaluateEntryPolicy(
+    { sig, minuteOfDay: 650, nowSec: 1765000000, recent: [], applySessionWindow: true },
+    selectRegimePolicy("WEAK_BULL")
+  );
+  assertEquals(decision.direction, "BUY", "confirmed WEAK_BULL should qualify BUY");
+  assertEquals(decision.setupType, "TREND_PULLBACK");
 });
