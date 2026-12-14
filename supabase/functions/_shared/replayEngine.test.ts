@@ -1,11 +1,18 @@
-// Unit tests for replayEngine.ts and replayCharges.ts.
-// STATUS: written in an environment where Deno could not be run. Not executed. Run with:
-//   deno test supabase/functions/_shared/replayEngine.test.ts
+// Unit tests for replayEngine.ts, replayCharges.ts, and quantEngine.ts.
+// Runs under both `deno test` and Node.js (`node --experimental-strip-types --test`).
 // These tests use hand-built bars as FIXTURES to check execution rules. They are not market data and
 // must never be used to report performance.
 
 import { calcCharges } from "./replayCharges.ts";
 import { runReplay, meanTrueRange, roundTick, type Bar, type ReplayConfig, type ReplayHooks } from "./replayEngine.ts";
+
+const registerTest: (name: string, fn: () => void | Promise<void>) => void =
+  typeof (globalThis as any).Deno?.test === "function"
+    ? (name, fn) => (globalThis as any).Deno.test(name, fn)
+    : await (async () => {
+        const { test } = await import("node:test");
+        return (name: string, fn: () => void | Promise<void>) => test(name, fn);
+      })();
 
 function assertEquals<T>(actual: T, expected: T, msg = "") {
   if (actual !== expected) throw new Error(`assertEquals failed ${msg}: expected ${String(expected)}, got ${String(actual)}`);
@@ -76,7 +83,7 @@ function hooksFor(series: Bar[], opts: { decideAt?: number; exitAt?: number; exi
 }
 
 // 1. No look-ahead: a decision on closed bar 1 fills at bar 2's OPEN, not bar 1's close.
-Deno.test("entry fills at next bar open, not same-candle close", async () => {
+registerTest("entry fills at next bar open, not same-candle close", async () => {
   const series = [bar(0, 100, 101, 99, 100), bar(1, 100, 110, 99, 109), bar(2, 120, 121, 119, 120), bar(3, 120, 121, 119, 120), bar(4, 120, 121, 119, 120)];
   const r = await runReplay(series, baseCfg({ squareOffMin: null }), hooksFor(series, { exitAt: 3 }));
   assertEquals(r.trades.length, 1, "one trade");
@@ -84,7 +91,7 @@ Deno.test("entry fills at next bar open, not same-candle close", async () => {
 });
 
 // 2. Gap-through stop fills at the bar open, not at the stop.
-Deno.test("gap through stop fills at open", async () => {
+registerTest("gap through stop fills at open", async () => {
   // Entry at bar2 open 100. Stop set from ATR; bar 3 opens far below the stop.
   const series = [
     bar(0, 100, 101, 99, 100),
@@ -101,7 +108,7 @@ Deno.test("gap through stop fills at open", async () => {
 });
 
 // 3. Intrabar stop trade-through fills at the stop level.
-Deno.test("intrabar stop fills at stop level", async () => {
+registerTest("intrabar stop fills at stop level", async () => {
   const series = [
     bar(0, 100, 101, 99, 100),
     bar(1, 100, 101, 99, 100),
@@ -115,7 +122,7 @@ Deno.test("intrabar stop fills at stop level", async () => {
 });
 
 // 4. Closed-bar exit executes at next bar open.
-Deno.test("dynamic exit on closed bar executes at next bar open", async () => {
+registerTest("dynamic exit on closed bar executes at next bar open", async () => {
   const series = [
     bar(0, 100, 101, 99, 100),
     bar(1, 100, 101, 99, 100),
@@ -129,7 +136,7 @@ Deno.test("dynamic exit on closed bar executes at next bar open", async () => {
 });
 
 // 5. Missing entry bar: entry is skipped and counted, never substituted.
-Deno.test("missing entry bar skips the trade", async () => {
+registerTest("missing entry bar skips the trade", async () => {
   const contract = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100)];
   const underlying = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100), bar(2, 100, 101, 99, 100)];
   const r = await runReplay(underlying, baseCfg(), hooksFor(contract));
@@ -138,7 +145,7 @@ Deno.test("missing entry bar skips the trade", async () => {
 });
 
 // 6. Unavailable contract: refused for that signal and recorded.
-Deno.test("unavailable contract is recorded, not traded", async () => {
+registerTest("unavailable contract is recorded, not traded", async () => {
   const underlying = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100), bar(2, 100, 101, 99, 100)];
   const hooks = hooksFor(underlying);
   hooks.ensureSeries = async () => ({ ok: false, reason: "CONTRACT_NOT_IN_SCRIPMASTER" });
@@ -149,7 +156,7 @@ Deno.test("unavailable contract is recorded, not traded", async () => {
 });
 
 // 7. Trailing stop never loosens.
-Deno.test("trailing stop only tightens", async () => {
+registerTest("trailing stop only tightens", async () => {
   const series = [
     bar(0, 100, 101, 99, 100),
     bar(1, 100, 101, 99, 100),
@@ -169,7 +176,7 @@ Deno.test("trailing stop only tightens", async () => {
 });
 
 // 8. Daily loss limit blocks new entries after a realized loss.
-Deno.test("daily loss limit stops new entries", async () => {
+registerTest("daily loss limit stops new entries", async () => {
   const series = [
     bar(0, 100, 101, 99, 100),
     bar(1, 100, 101, 99, 100),
@@ -188,14 +195,14 @@ Deno.test("daily loss limit stops new entries", async () => {
 });
 
 // 9. Profit factor is undefined (null) when there are no losing trades, not 99.
-Deno.test("profit factor is null with no losses", async () => {
+registerTest("profit factor is null with no losses", async () => {
   const series = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100), bar(2, 100, 101, 99, 100), bar(3, 100, 110, 100, 110), bar(4, 110, 111, 109, 110)];
   const r = await runReplay(series, baseCfg(), hooksFor(series, { exitAt: 3 }));
   assertEquals(r.metrics.profitFactor, r.metrics.losses === 0 ? null : r.metrics.profitFactor, "undefined when no losses");
 });
 
 // 10. Charges are deducted and net = gross - entry charges - exit charges.
-Deno.test("net P&L equals gross minus charges", async () => {
+registerTest("net P&L equals gross minus charges", async () => {
   const series = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100), bar(2, 100, 101, 99, 100), bar(3, 110, 111, 109, 110), bar(4, 110, 111, 109, 110)];
   const cfg = baseCfg({ chargeFn: (_s, t) => t * 0.001 });
   const r = await runReplay(series, cfg, hooksFor(series, { exitAt: 3 }));
@@ -205,7 +212,7 @@ Deno.test("net P&L equals gross minus charges", async () => {
 });
 
 // 11. Position sizing respects risk budget (no minimum-risk floor).
-Deno.test("sizing uses only the risk budget", async () => {
+registerTest("sizing uses only the risk budget", async () => {
   const series = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100), bar(2, 100, 101, 99, 100), bar(3, 100, 101, 99, 100), bar(4, 100, 101, 99, 100)];
   const cfg = baseCfg({ initialCapital: 10000, riskPerTradePct: 1, stopAtrMult: 1, allowFractional: true });
   const r = await runReplay(series, cfg, hooksFor(series, { exitAt: 3 }));
@@ -215,7 +222,7 @@ Deno.test("sizing uses only the risk budget", async () => {
 });
 
 // 12. Square-off exits at next bar open.
-Deno.test("square-off exits at next bar open", async () => {
+registerTest("square-off exits at next bar open", async () => {
   const series = [bar(0, 100, 101, 99, 100), bar(1, 100, 101, 99, 100), bar(2, 100, 101, 99, 100), bar(3, 101, 102, 100, 101), bar(4, 104, 105, 103, 104)];
   const cfg = baseCfg({ squareOffMin: 600, minuteOfDay: () => 900 });
   const r = await runReplay(series, cfg, hooksFor(series));
@@ -223,13 +230,13 @@ Deno.test("square-off exits at next bar open", async () => {
 });
 
 // 13. Rounding helpers and mean true range.
-Deno.test("tick rounding is directional", () => {
+registerTest("tick rounding is directional", () => {
   const cfg = { tick: 0.05 } as ReplayConfig;
   assertEquals(roundTick(cfg, 100.01, "UP"), 100.05, "up");
   assertEquals(roundTick(cfg, 100.09, "DOWN"), 100.05, "down");
 });
 
-Deno.test("mean true range uses only bars up to the index", () => {
+registerTest("mean true range uses only bars up to the index", () => {
   const bars = [bar(0, 10, 11, 9, 10), bar(1, 10, 12, 9, 11), bar(2, 11, 13, 10, 12), bar(3, 12, 14, 11, 13), bar(4, 13, 15, 12, 14)];
   assert(Number.isNaN(meanTrueRange(bars, 2, 14, 4)), "insufficient bars -> NaN");
   const v = meanTrueRange(bars, 4, 14, 4);
@@ -237,7 +244,7 @@ Deno.test("mean true range uses only bars up to the index", () => {
 });
 
 // 14. Charge model: STT only on sell, stamp only on buy, crypto flat percent.
-Deno.test("charge model applies STT on sell and stamp on buy for options", () => {
+registerTest("charge model applies STT on sell and stamp on buy for options", () => {
   const buy = calcCharges("NFO_OPTIONS", "BUY", 100000);
   const sell = calcCharges("NFO_OPTIONS", "SELL", 100000);
   assertEquals(buy.stt, 0, "no STT on buy");
@@ -246,8 +253,12 @@ Deno.test("charge model applies STT on sell and stamp on buy for options", () =>
   assert(buy.stamp > 0, "stamp on buy");
 });
 
-Deno.test("crypto fee is a percentage of notional, not flat", () => {
-  const small = calcCharges("CRYPTO_SPOT", "BUY", 1000).total;
-  const big = calcCharges("CRYPTO_SPOT", "BUY", 100000).total;
-  assertEquals(Math.round(big / small), 100, "scales with notional");
+registerTest("crypto fee is fixed ₹20 per side (₹40 round-trip), independent of notional", () => {
+  const smallBuy = calcCharges("CRYPTO_SPOT", "BUY", 1000).total;
+  const bigBuy = calcCharges("CRYPTO_SPOT", "BUY", 100000).total;
+  const sell = calcCharges("CRYPTO_SPOT", "SELL", 100000).total;
+  assertEquals(smallBuy, 20, "fixed ₹20 entry fee");
+  assertEquals(bigBuy, 20, "independent of notional");
+  assertEquals(sell, 20, "fixed ₹20 exit fee");
+  assertEquals(bigBuy + sell, 40, "₹40 round-trip");
 });
