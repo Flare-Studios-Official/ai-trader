@@ -27,6 +27,7 @@ import {
 } from "../_shared/quantEngine.ts";
 import { closePaperPosition, openPaperPosition, selectRealOptionCandidate } from "../_shared/paperBroker.ts";
 import { selectRegimePolicy, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
+import { getIndianMarketBrain } from "../_shared/indianMarketBrains.ts";
 
 async function refreshAllLiveQuotes(
   supabase: SupabaseClient,
@@ -157,35 +158,35 @@ async function refreshAllLiveQuotes(
   if (!qRes.ok) {
     angelError = qRes.error;
   } else {
-      for (const item of qRes.fetched) {
-        const key = `${item.exchange}:${item.symbolToken}`;
-        const meta = tokenMeta.get(key);
-        quoteByExchToken.set(key, item);
-        if (meta) {
-          quoteBySymbol.set(meta.symbol, item);
-          const hasValidPrice = Number(item.ltp) > 0;
-          cacheRows.push({
-            symbol: meta.symbol,
-            display_name: meta.displayName,
-            exchange: item.exchange,
-            token: String(item.symbolToken),
-            asset_type: meta.assetType,
-            ltp: item.ltp,
-            open_price: item.open,
-            high_price: item.high,
-            low_price: item.low,
-            close_price: item.close,
-            net_change: item.netChange,
-            percent_change: item.percentChange,
-            volume: item.tradeVolume || 0,
-            oi: item.opnInterest || 0,
-            feed_time: item.exchFeedTime || nowIso,
-            data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
-            source: "Angel One SmartAPI",
-            updated_at: nowIso,
-          });
-        }
+    for (const item of qRes.fetched) {
+      const key = `${item.exchange}:${item.symbolToken}`;
+      const meta = tokenMeta.get(key);
+      quoteByExchToken.set(key, item);
+      if (meta) {
+        quoteBySymbol.set(meta.symbol, item);
+        const hasValidPrice = Number(item.ltp) > 0;
+        cacheRows.push({
+          symbol: meta.symbol,
+          display_name: meta.displayName,
+          exchange: item.exchange,
+          token: String(item.symbolToken),
+          asset_type: meta.assetType,
+          ltp: item.ltp,
+          open_price: item.open,
+          high_price: item.high,
+          low_price: item.low,
+          close_price: item.close,
+          net_change: item.netChange,
+          percent_change: item.percentChange,
+          volume: item.tradeVolume || 0,
+          oi: item.opnInterest || 0,
+          feed_time: item.exchFeedTime || nowIso,
+          data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
+          source: "Angel One SmartAPI",
+          updated_at: nowIso,
+        });
       }
+    }
   }
 
   if (angelError) {
@@ -263,6 +264,7 @@ async function evaluateAndUpdatePositions(
         : await fetchAngelCandles(supabase, String(pos.exchange), String(pos.instrument_token), "1m", 10_000);
       const candles = cRes.ok ? cRes.candles : [];
       const isEquityPos = pos.asset_type === "EQUITY_SPOT" || (!pos.option_type && !isCrypto);
+      const posBrain = !isCrypto && !isEquityPos ? getIndianMarketBrain(String(pos.underlying || pos.symbol)) : null;
       const dyn = evaluateDynamicExit({
         isLong,
         entryPrice: entryPx,
@@ -275,6 +277,15 @@ async function evaluateAndUpdatePositions(
         openedAtMs: pos.opened_at ? Date.parse(pos.opened_at) : Date.now(),
         nowMs: Date.now(),
         chargeSegment: isCrypto ? "CRYPTO_SPOT" : isEquityPos ? "NSE_EQUITY_INTRADAY" : "NFO_OPTIONS",
+        takeProfit: Number(pos.take_profit || 0),
+        brainParams: posBrain
+          ? {
+              beTriggerAtr: posBrain.beTriggerAtr,
+              beMinNetInr: posBrain.beMinNetInr,
+              trailTriggerAtr: posBrain.trailTriggerAtr,
+              trailAtrMult: posBrain.trailAtrMult,
+            }
+          : undefined,
       });
       nextStopLoss = dyn.nextStopLoss;
       if (dyn.action === "EXIT_NOW") {
@@ -323,6 +334,7 @@ async function evaluateAndUpdatePositions(
       const livePx = isCrypto
         ? btcPrice || Number(pos.current_price)
         : Number(quoteByExchToken.get(`${pos.exchange}:${pos.instrument_token}`)?.ltp || pos.current_price);
+      // Close only if position is currently losing; protect profitable trades
       const isLong = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
       const isLosing = isLong ? livePx < Number(pos.entry_price) : livePx > Number(pos.entry_price);
       if (isLosing) {
@@ -526,10 +538,12 @@ Deno.serve(async (req: Request) => {
 
           if (isCryptoSelected) {
             [res1m, res5m] = await Promise.all([
-              fetchBitcoinCandles("1m", 80),
-              fetchBitcoinCandles("5m", 60),
+              fetchBitcoinCandles("1m", 120),
+              fetchBitcoinCandles("5m", 120),
             ]);
-            liveSpotPx = Number(quotesRes.btcPrice || 0);
+            liveSpotPx = quotesRes.btcPrice || 0;
+          } else if (!(await isAngelConfigured(supabase))) {
+            res1m = { ok: false, error: "Angel One SmartAPI credentials not configured" };
           } else if (CORE_INDICES[selected]) {
             const spec = CORE_INDICES[selected];
             instExch = spec.exchange;
@@ -569,7 +583,7 @@ Deno.serve(async (req: Request) => {
           if (!res1m.ok || liveSpotPx <= 0 || lastBarAgeSec > 300) {
             workerStatus = `DATA_UNAVAILABLE: ${!res1m.ok ? res1m.error : liveSpotPx <= 0 ? "Live price missing" : `Stale 1m candle (${lastBarAgeSec}s old)`}`;
           } else {
-            const latestSig = computeSmartScalpSignal(candles1m, liveSpotPx, candles5m);
+            const latestSig = computeSmartScalpSignal(candles1m, liveSpotPx, candles5m, selected);
             const sigTsIso = new Date().toISOString();
 
             const oneHourAgoIso = new Date(Date.now() - 3600_000).toISOString();
@@ -596,7 +610,7 @@ Deno.serve(async (req: Request) => {
                 recent: recentClosed,
                 applySessionWindow: !isCryptoSelected,
               },
-              selectRegimePolicy(latestSig.marketRegime)
+              selectRegimePolicy(latestSig.marketRegime, selected)
             );
             const effectiveSignal: "BUY" | "SELL" | "HOLD" =
               entryPolicy.direction === "WAIT" ? "HOLD" : entryPolicy.direction;
@@ -684,6 +698,8 @@ Deno.serve(async (req: Request) => {
                 });
               }
             } else {
+              // Duplicate-signal & post-loss guard (Freqtrade confirm_trade_entry + StoplossGuard):
+              // Block same-bar duplicates AND require stronger conviction (>=72) to re-enter same direction after a loss
               const { data: dupRow } = await supabase
                 .from("system_kv")
                 .select("value")
