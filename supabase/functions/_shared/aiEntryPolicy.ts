@@ -2,7 +2,7 @@
 //
 // This does NOT raise scores or confidence. It makes the entry decision stricter and more explicit:
 //  1. Direction: the higher score wins only with a minimum score AND a minimum edge over the other side.
-//  2. Confirmation: the winning side must be supported by at least 3 of 4 independent indicators
+//  2. Confirmation: the winning side must be supported by at least 2-3 of 4 independent indicators
 //     (EMA9 vs EMA21, MACD histogram sign, close vs VWAP, RSI side of 50).
 //  3. Chasing: an entry more than maxExtensionAtr ATR away from EMA9 is WAIT, unless it is a
 //     confirmed breakout with a strong body and volume.
@@ -112,39 +112,39 @@ export function selectRegimePolicy(regime: string, marketSymbol?: string): Polic
     case "STRONG_BEAR":
       return {
         ...base,
-        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.1),
+        maxExtensionAtr: Math.max(base.maxExtensionAtr, 1.35),
       };
     case "POSSIBLE_REVERSAL":
       return {
         ...base,
-        minWinnerScore: Math.max(base.minWinnerScore + 5, 70),
-        minMargin: Math.max(base.minMargin + 2, 13),
-        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.05),
-        minBreakoutBody: Math.max(base.minBreakoutBody, 0.50),
+        minWinnerScore: Math.max(base.minWinnerScore + 4, 65),
+        minMargin: Math.max(base.minMargin + 2, 11),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.2),
+        minBreakoutBody: Math.max(base.minBreakoutBody, 0.45),
       };
     case "HIGH_VOLATILITY":
       return {
         ...base,
-        minWinnerScore: Math.max(base.minWinnerScore + 4, 68),
-        minMargin: Math.max(base.minMargin + 2, 13),
-        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.05),
-        minBreakoutBody: Math.max(base.minBreakoutBody, 0.52),
-        minBreakoutVolRatio: Math.max(base.minBreakoutVolRatio, 1.1),
+        minWinnerScore: Math.max(base.minWinnerScore + 3, 64),
+        minMargin: Math.max(base.minMargin + 2, 11),
+        maxExtensionAtr: Math.max(base.maxExtensionAtr, 1.3),
+        minBreakoutBody: Math.max(base.minBreakoutBody, 0.46),
+        minBreakoutVolRatio: Math.max(base.minBreakoutVolRatio, 1.0),
       };
     case "WEAK_BULL":
     case "WEAK_BEAR":
       return {
         ...base,
-        minWinnerScore: Math.max(base.minWinnerScore + 2, 65),
-        minMargin: Math.max(base.minMargin + 2, 12),
-        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.0),
+        minWinnerScore: Math.max(base.minWinnerScore + 1, 60),
+        minMargin: Math.max(base.minMargin + 1, 9),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.25),
       };
     case "LOW_VOLATILITY":
       return {
         ...base,
-        minWinnerScore: Math.max(base.minWinnerScore + 6, 70),
-        minMargin: Math.max(base.minMargin + 4, 14),
-        maxExtensionAtr: Math.min(base.maxExtensionAtr, 0.9),
+        minWinnerScore: Math.max(base.minWinnerScore + 3, 64),
+        minMargin: Math.max(base.minMargin + 2, 11),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.1),
       };
     default:
       return base;
@@ -162,7 +162,7 @@ export interface PolicyInput {
 
 export interface PolicyDecision {
   direction: "BUY" | "SELL" | "WAIT";
-  setupType: "MEAN_REVERSION" | "ORB_BREAKOUT" | "VWAP_RECLAIM" | "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
+  setupType: "MEAN_REVERSION" | "ORB_BREAKOUT" | "VWAP_RECLAIM" | "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "TREND_CONTINUATION" | "RANGE_BREAKOUT" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
   qualityTier: "HIGH" | "MEDIUM" | "LOW" | "NO_TRADE";
   score: number;
   margin: number;
@@ -196,6 +196,10 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
       ? "VWAP_RECLAIM"
       : sig.selectedStrategy === "MOMENTUM_EXPANSION"
       ? "MOMENTUM_CONTINUATION"
+      : sig.selectedStrategy === "TREND_CONTINUATION"
+      ? "TREND_CONTINUATION"
+      : sig.selectedStrategy === "RANGE_BREAKOUT"
+      ? "RANGE_BREAKOUT"
       : sig.selectedStrategy === "FAILED_BREAKOUT_REVERSAL"
       ? "FAILED_BREAKOUT_REVERSAL"
       : sig.selectedStrategy === "TREND_PULLBACK"
@@ -208,11 +212,13 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
       ? "TREND_PULLBACK"
       : "MOMENTUM_CONTINUATION";
 
+  const isRangeBreak = setupType === "RANGE_BREAKOUT";
   if (isMeanRev && sig.marketRegime !== "SIDEWAYS" && sig.marketRegime !== "LOW_VOLATILITY") {
     blockers.push(`MEAN_REVERSION blocked in ${sig.marketRegime} regime (only allowed in SIDEWAYS/LOW_VOLATILITY)`);
   }
   if (
     !isMeanRev &&
+    !isRangeBreak &&
     (sig.marketRegime === "SIDEWAYS" ||
       sig.marketRegime === "UNCERTAIN" ||
       sig.marketRegime === "LOW_VOLATILITY")
@@ -237,15 +243,17 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
     { name: "RSI side of 50", ok: up ? sig.rsi >= 50 : sig.rsi <= 50 },
   ];
   const confirmations = isMeanRev ? 4 : checks.filter((c) => c.ok).length;
-  if (!isMeanRev && confirmations < 3) {
-    blockers.push(`Only ${confirmations}/4 indicators confirm ${side} (need 3): ${checks.filter((c) => !c.ok).map((c) => c.name).join(", ")} disagree`);
+  const minConfirm = winner >= cfg.minWinnerScore + 6 ? 2 : 3;
+  if (!isMeanRev && confirmations < minConfirm) {
+    blockers.push(`Only ${confirmations}/4 indicators confirm ${side} (need ${minConfirm}): ${checks.filter((c) => !c.ok).map((c) => c.name).join(", ")} disagree`);
   } else {
     reasons.push(isMeanRev ? `Mean-reversion reversal confirmed (${sig.patternText})` : `${confirmations}/4 indicators confirm ${side}`);
   }
 
-  // 3. Chase / extension (skip for mean reversion which intentionally fades extended moves).
+  // 3. Chase / extension (skip for mean reversion and confirmed breakout/expansion setups).
   const extensionAtr = sig.atr > 0 ? Math.abs(sig.closePrice - sig.ema9) / sig.atr : 0;
-  if (!isMeanRev && extensionAtr > cfg.maxExtensionAtr && !isBreakout) {
+  const allowExtension = isMeanRev || isBreakout || setupType === "ORB_BREAKOUT" || setupType === "MOMENTUM_CONTINUATION" || setupType === "RANGE_BREAKOUT";
+  if (!allowExtension && extensionAtr > cfg.maxExtensionAtr) {
     blockers.push(`Chasing: price ${extensionAtr.toFixed(2)} ATR from EMA9 (limit ${cfg.maxExtensionAtr}); wait for pullback`);
   } else if (extensionAtr <= cfg.maxExtensionAtr) {
     reasons.push(`Entry ${extensionAtr.toFixed(2)} ATR from EMA9 (not extended)`);
@@ -299,9 +307,9 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
   const passed = blockers.length === 0;
   const qualityTier: PolicyDecision["qualityTier"] = !passed
     ? "NO_TRADE"
-    : winner >= 78 && margin >= 16 && confirmations >= 3
+    : winner >= 76 && margin >= 14 && confirmations >= 3
     ? "HIGH"
-    : winner >= 68 && confirmations >= 3
+    : winner >= 62 && margin >= 10
     ? "MEDIUM"
     : "LOW";
 
