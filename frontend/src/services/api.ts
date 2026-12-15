@@ -6,7 +6,7 @@ import {
 } from '../types';
 
 const DEFAULT_SUPABASE_API = 'https://opmkursqgkqvqvlwtzin.supabase.co/functions/v1/trader-api';
-const GATEWAY_KEY_STORAGE = 'ai_trader_gateway_key';
+let websiteSessionToken = '';
 
 function getApiBase(): string {
   const envUrl = (import.meta as any)?.env?.VITE_API_BASE_URL;
@@ -24,22 +24,28 @@ function getApiBase(): string {
   return '/api';
 }
 
-export function getStoredGatewayKey(): string {
-  try {
-    return typeof localStorage !== 'undefined' ? (localStorage.getItem(GATEWAY_KEY_STORAGE) || '').trim() : '';
-  } catch {
-    return '';
-  }
+export function hasWebsiteSession(): boolean {
+  return Boolean(websiteSessionToken);
 }
 
-export function setStoredGatewayKey(key: string): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const trimmed = key.trim();
-      if (trimmed) localStorage.setItem(GATEWAY_KEY_STORAGE, trimmed);
-      else localStorage.removeItem(GATEWAY_KEY_STORAGE);
-    }
-  } catch {}
+export function clearWebsiteSession(): void {
+  websiteSessionToken = '';
+}
+
+export async function loginWithWebsitePassword(password: string): Promise<void> {
+  const base = getApiBase();
+  const isCrossOrigin = base.startsWith('http://') || base.startsWith('https://');
+  const res = await fetch(`${base}/auth/login`, {
+    method: 'POST',
+    credentials: isCrossOrigin ? 'omit' : 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.token) {
+    throw new Error(data?.error || 'Invalid website password');
+  }
+  websiteSessionToken = String(data.token);
 }
 
 export class ApiAuthError extends Error {
@@ -54,19 +60,19 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const base = getApiBase();
   const url = `${base}${path}`;
   const isCrossOrigin = base.startsWith('http://') || base.startsWith('https://');
-  const gatewayKey = getStoredGatewayKey();
   const res = await fetch(url, {
     credentials: isCrossOrigin ? 'omit' : 'include',
     headers: {
       'Content-Type': 'application/json',
-      ...(gatewayKey ? { 'x-gateway-key': gatewayKey } : {}),
+      ...(websiteSessionToken ? { Authorization: `Bearer ${websiteSessionToken}` } : {}),
       ...(init?.headers || {}),
     },
     ...init,
   });
 
   if (res.status === 401) {
-    throw new ApiAuthError('Authentication required — please sign in or retry cloud sync.');
+    websiteSessionToken = '';
+    throw new ApiAuthError('Authentication required — please enter the website password.');
   }
 
   const data = await res.json();

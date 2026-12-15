@@ -8,7 +8,14 @@ import {
   PositionsSubTab,
   SearchInstrumentItem,
 } from './types';
-import { ApiAuthError, fetchOverview, getStoredGatewayKey, setStoredGatewayKey, toggleAutoTrade } from './services/api';
+import {
+  ApiAuthError,
+  clearWebsiteSession,
+  fetchOverview,
+  hasWebsiteSession,
+  loginWithWebsitePassword,
+  toggleAutoTrade,
+} from './services/api';
 import { TopHeader } from './components/TopHeader';
 import { BottomNav } from './components/BottomNav';
 import { HomeView } from './components/HomeView';
@@ -31,7 +38,10 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [authBlocked, setAuthBlocked] = useState(false);
-  const [gatewayKeyInput, setGatewayKeyInput] = useState(() => getStoredGatewayKey());
+  const [isUnlocked, setIsUnlocked] = useState(() => hasWebsiteSession());
+  const [passwordInput, setPasswordInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     try {
       const saved = localStorage.getItem('ai_trader_active_tab');
@@ -96,6 +106,8 @@ export function App() {
       setAuthBlocked(false);
     } catch (e: any) {
       if (e instanceof ApiAuthError || e?.status === 401) {
+        clearWebsiteSession();
+        setIsUnlocked(false);
         setAuthBlocked(true);
       }
       setLoadError(e?.message || 'Unable to connect to cloud trading engine');
@@ -103,11 +115,11 @@ export function App() {
   }, [activeChartTab?.symbol]);
 
   useEffect(() => {
-    if (authBlocked) return;
+    if (!isUnlocked || authBlocked) return;
     refreshOverview();
     const iv = setInterval(refreshOverview, 1000);
     return () => clearInterval(iv);
-  }, [refreshOverview, authBlocked]);
+  }, [refreshOverview, isUnlocked, authBlocked]);
 
   const openSymbolChart = (symbol: string, exchange: string, token: string, label?: string) => {
     const id = symbol;
@@ -144,6 +156,56 @@ export function App() {
     await refreshOverview();
   };
 
+  if (!isUnlocked) {
+    return (
+      <div className="min-h-screen bg-[#F4F6FA] flex items-center justify-center p-6">
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-card p-6 max-w-sm w-full text-center space-y-3">
+          <div className="w-10 h-10 rounded-xl bg-[#3F5BD9] text-white font-bold flex items-center justify-center mx-auto">
+            AI
+          </div>
+          <div className="text-sm font-bold text-slate-900">AI Trader Access</div>
+          <p className="text-xs text-slate-500">Enter your website password to continue.</p>
+          {authError && <p className="text-xs font-medium text-rose-600">{authError}</p>}
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setAuthBusy(true);
+              setAuthError(null);
+              try {
+                await loginWithWebsitePassword(passwordInput);
+                setPasswordInput('');
+                setAuthBlocked(false);
+                setLoadError(null);
+                setIsUnlocked(true);
+              } catch (err: any) {
+                setAuthError(err?.message || 'Invalid website password');
+              } finally {
+                setAuthBusy(false);
+              }
+            }}
+            className="space-y-2.5 text-left"
+          >
+            <input
+              type="password"
+              autoFocus
+              value={passwordInput}
+              onChange={(e) => setPasswordInput(e.target.value)}
+              placeholder="Website password"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#3F5BD9]/30"
+            />
+            <button
+              type="submit"
+              disabled={authBusy || !passwordInput}
+              className="w-full py-2 rounded-xl bg-[#3F5BD9] disabled:opacity-50 text-white text-xs font-bold"
+            >
+              {authBusy ? 'Verifying...' : 'Unlock AI Trader'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   if (!overview) {
     return (
       <div className="min-h-screen bg-[#F4F6FA] flex items-center justify-center p-6">
@@ -155,35 +217,6 @@ export function App() {
             <>
               <div className="text-sm font-bold text-slate-900">Connection Notice</div>
               <p className="text-xs text-slate-500">{loadError}</p>
-              {authBlocked && !(typeof window !== 'undefined' && window.location.pathname.startsWith('/about/ai-trader')) && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    setStoredGatewayKey(gatewayKeyInput);
-                    setAuthBlocked(false);
-                    setLoadError(null);
-                    refreshOverview();
-                  }}
-                  className="space-y-2 text-left"
-                >
-                  <label className="block text-[11px] font-semibold text-slate-600">
-                    Gateway Key
-                  </label>
-                  <input
-                    type="password"
-                    value={gatewayKeyInput}
-                    onChange={(e) => setGatewayKeyInput(e.target.value)}
-                    placeholder="Enter your AI Trader gateway key"
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#3F5BD9]/30"
-                  />
-                  <button
-                    type="submit"
-                    className="w-full py-2 rounded-xl bg-[#3F5BD9] text-white text-xs font-bold"
-                  >
-                    Connect with Gateway Key
-                  </button>
-                </form>
-              )}
               <div className="flex flex-col gap-2">
                 <button
                   onClick={() => {
@@ -194,14 +227,6 @@ export function App() {
                 >
                   Retry Cloud Sync
                 </button>
-                {authBlocked && typeof window !== 'undefined' && window.location.pathname.startsWith('/about/ai-trader') && (
-                  <a
-                    href="/about/ai-trader"
-                    className="w-full py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold block"
-                  >
-                    Re-open Sign-In Gate
-                  </a>
-                )}
               </div>
             </>
           ) : (

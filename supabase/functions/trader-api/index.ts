@@ -1,6 +1,12 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { CORS_HEADERS, jsonResponse, verifyGatewayOrWorkerRequest } from "../_shared/auth.ts";
+import {
+  CORS_HEADERS,
+  createWebsiteSessionToken,
+  jsonResponse,
+  verifyGatewayOrWorkerRequest,
+  verifyWebsitePassword,
+} from "../_shared/auth.ts";
 import {
   CORE_INDICES,
   POPULAR_EQUITY_TOKENS,
@@ -341,13 +347,33 @@ Deno.serve(async (req: Request) => {
     Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
   );
 
+  const path = getSubPath(req.url);
+
+  if (path === "/auth/login" && req.method === "POST") {
+    try {
+      const body = await req.json().catch(() => ({}));
+      const password = String(body?.password ?? "");
+      const ok = await verifyWebsitePassword(password, supabase);
+      if (!ok) {
+        return jsonResponse({ error: "Invalid website password" }, 401);
+      }
+      const token = await createWebsiteSessionToken(43200);
+      if (!token) {
+        return jsonResponse({ error: "Session signing unavailable" }, 500);
+      }
+      return jsonResponse({ ok: true, token, expiresIn: 43200 });
+    } catch {
+      return jsonResponse({ error: "Invalid login request" }, 400);
+    }
+  }
+
   const auth = await verifyGatewayOrWorkerRequest(req, supabase, ["gateway", "worker"]);
   if (!auth.authorized) {
     return jsonResponse({ error: "Unauthorized gateway request" }, 401);
   }
 
   const url = new URL(req.url);
-  const path = getSubPath(req.url);
+  // path resolved prior to auth check
   const indianSession = getIndianMarketSession();
   const cryptoSession = getCryptoSession();
 

@@ -23,11 +23,66 @@ async function sha256Hex(input: string): Promise<string> {
     .join("");
 }
 
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(message));
+  return Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function createWebsiteSessionToken(ttlSeconds = 43200): Promise<string | null> {
+  const secret = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+  if (!secret) return null;
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const nonceBytes = new Uint8Array(12);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = Array.from(nonceBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  const payload = `${exp}.${nonce}`;
+  const sig = await hmacSha256Hex(secret, `website:${payload}`);
+  return `${payload}.${sig}`;
+}
+
+export async function verifyWebsiteSessionToken(token: string): Promise<boolean> {
+  const secret = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+  if (!secret || !token) return false;
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [expStr, nonce, sig] = parts;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000) || !nonce || !sig) return false;
+  const expected = await hmacSha256Hex(secret, `website:${expStr}.${nonce}`);
+  return constantTimeEqual(sig, expected);
+}
+
+export async function verifyWebsitePassword(
+  password: string,
+  supabase: SupabaseClient
+): Promise<boolean> {
+  if (!password) return false;
+  const { data: row } = await supabase
+    .from("system_kv")
+    .select("value")
+    .eq("key", "website_password_hash")
+    .maybeSingle();
+  const expected = (row?.value as { sha256?: string } | null)?.sha256 || "";
+  if (!expected) return false;
+  const actual = await sha256Hex(password);
+  return constantTimeEqual(actual, expected);
+}
+
 export async function verifyGatewayOrWorkerRequest(
   req: Request,
   supabase: SupabaseClient,
   allowedRoles: Array<"gateway" | "worker"> = ["gateway", "worker"]
-): Promise<{ authorized: boolean; role?: "gateway" | "worker" | "service" }> {
+): Promise<{ authorized: boolean; role?: "gateway" | "worker" | "service" | "website" }> {
   const gwHeader = req.headers.get("x-gateway-key") || "";
   const wkHeader = req.headers.get("x-worker-token") || "";
   const authHeader = req.headers.get("authorization") || "";
@@ -37,6 +92,9 @@ export async function verifyGatewayOrWorkerRequest(
     const bearer = authHeader.slice(7).trim();
     if (constantTimeEqual(bearer, serviceKey)) {
       return { authorized: true, role: "service" };
+    }
+    if (allowedRoles.includes("gateway") && await verifyWebsiteSessionToken(bearer)) {
+      return { authorized: true, role: "website" };
     }
   }
 
