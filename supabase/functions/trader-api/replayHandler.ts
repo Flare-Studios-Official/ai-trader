@@ -27,6 +27,7 @@ import {
 } from "../_shared/historicalOptions.ts";
 import type { OptionContract, SeriesQuality } from "../_shared/historicalOptions.ts";
 import { selectRegimePolicy, evaluateEntryPolicy, getRiskProfilePct } from "../_shared/aiEntryPolicy.ts";
+import { getIndianMarketBrain, resolveTargetNetInr, type IndianMarketBrain } from "../_shared/indianMarketBrains.ts";
 
 export const ENGINE_VERSION = `replay_engine_v1 (${STRATEGY_VERSION})`;
 const IST_MS = 19800 * 1000;
@@ -47,12 +48,14 @@ interface Risk {
   riskPerTradePct: number;
   maxDailyLossInr: number;
   maxTradesPerDay: number;
+  targetMode: string;
 }
 
 interface SignalLogEntry {
   time: string;
   decision: "BUY" | "SELL" | "WAIT";
   strategy: string;
+  qualityTier: string;
   buyScore: number;
   sellScore: number;
   regime: string;
@@ -70,12 +73,19 @@ const refuse = (code: string, message: string, details: Record<string, unknown> 
 
 function buildRisk(account: any, body: any): Risk {
   const req = Number(body?.initial_capital);
-  const profilePct = body?.risk_profile ? getRiskProfilePct(String(body.risk_profile)) : Number(account.risk_per_trade_pct || 1);
+  const initialCapital = Number.isFinite(req) && req >= 10000 ? req : 30000;
+  // Default to CONSERVATIVE (1%) unless an explicit risk_profile is passed (never silently inherit 25% DB test values)
+  const profilePct = body?.risk_profile ? getRiskProfilePct(String(body.risk_profile)) : 1.0;
+  const reqDailyLoss = Number(body?.max_daily_loss_inr);
+  const maxDailyLossInr = Number.isFinite(reqDailyLoss) && reqDailyLoss >= 100
+    ? reqDailyLoss
+    : Math.min(Math.max(100, Number(account.max_daily_loss_amount || 1500)), Math.round(initialCapital * 0.05));
   return {
-    initialCapital: Number.isFinite(req) && req >= 10000 ? req : 30000,
-    riskPerTradePct: clamp(profilePct, 0.05, 5),
-    maxDailyLossInr: Math.max(100, Number(account.max_daily_loss_amount || 5000)),
-    maxTradesPerDay: clamp(Math.round(Number(account.max_trades_per_day || 20)), 1, 100),
+    initialCapital,
+    riskPerTradePct: clamp(profilePct, 0.25, 2.5),
+    maxDailyLossInr,
+    maxTradesPerDay: clamp(Math.round(Number(body?.max_trades_per_day || 15)), 1, 50),
+    targetMode: String(body?.target_mode || "AUTO").toUpperCase(),
   };
 }
 
@@ -86,21 +96,23 @@ function decideFromHistory(
   htf15: CandleBar[],
   recent: Array<{ view: "LONG" | "SHORT"; netInr: number; entryTimeSec: number; exitTimeSec: number }>,
   log: SignalLogEntry[],
-  applySessionWindow: boolean
+  applySessionWindow: boolean,
+  marketSymbol?: string
 ): Decision | null {
   const bar = history[history.length - 1];
   // Only 15m candles that closed at or before the current bar's close (no future data).
   const slice15 = htf15.filter((c) => c.time + 900 <= bar.time + tfSec);
-  const sig = computeSmartScalpSignal(history as CandleBar[], bar.close, slice15);
+  const sig = computeSmartScalpSignal(history as CandleBar[], bar.close, slice15, marketSymbol);
   const pol = evaluateEntryPolicy(
     { sig, minuteOfDay: minuteOfDayOf(bar.time), nowSec: bar.time, recent, applySessionWindow },
-    selectRegimePolicy(sig.marketRegime)
+    selectRegimePolicy(sig.marketRegime, marketSymbol)
   );
   if (log.length < SIGNAL_LOG_CAP) {
     log.push({
       time: new Date(bar.time * 1000).toISOString(),
       decision: pol.direction,
       strategy: pol.setupType,
+      qualityTier: pol.qualityTier,
       buyScore: sig.buyScore,
       sellScore: sig.sellScore,
       regime: sig.marketRegime,
@@ -114,12 +126,14 @@ function decideFromHistory(
   return {
     direction: pol.direction === "BUY" ? "LONG" : "SHORT",
     regime: sig.marketRegime,
+    strategy: pol.setupType,
+    qualityTier: pol.qualityTier,
     score: pol.score,
     reasons: [`Strategy: ${pol.setupType}`, ...pol.reasons, sig.decisionReason],
   };
 }
 
-/** Dynamic exit on CLOSED bars using the existing quantEngine exit logic, applied to the traded series. */
+/** Dynamic exit on CLOSED bars using the V9 market-brain-aware exit logic, applied to the traded series. */
 function exitFromDynamic(
   contractBars: Bar[],
   k: number,
@@ -127,12 +141,26 @@ function exitFromDynamic(
   isCrypto: boolean,
   fx: number,
   tfSec: number,
-  chargeSegment: "NFO_OPTIONS" | "NSE_EQUITY_INTRADAY" | "CRYPTO_SPOT"
+  chargeSegment: "NFO_OPTIONS" | "NSE_EQUITY_INTRADAY" | "CRYPTO_SPOT",
+  brain: IndianMarketBrain | null = null,
+  targetMode = "AUTO"
 ): ExitDecision {
   const atr = meanTrueRange(contractBars, k, 14, 4);
-  const takeProfit = Number.isFinite(atr) && atr > 0
-    ? (p.posDir === "LONG" ? p.entryPx + atr * 2.8 : p.entryPx - atr * 2.8)
-    : 0;
+  let takeProfit = 0;
+  if (!isCrypto && chargeSegment === "NFO_OPTIONS" && p.qty > 0) {
+    const targetNetInr = resolveTargetNetInr(brain, targetMode);
+    const estCharges =
+      calcCharges("NFO_OPTIONS", "BUY", p.entryPx * p.qty).total +
+      calcCharges("NFO_OPTIONS", "SELL", p.entryPx * p.qty).total;
+    const targetMovePerUnit = (targetNetInr + estCharges) / p.qty;
+    const minRrMove = Math.max(0.5, (p.entryPx - p.stop) * (brain?.minRewardRiskRatio ?? 1.25));
+    const boundedMove = Number.isFinite(atr) && atr > 0
+      ? Math.min(Math.max(targetMovePerUnit, minRrMove), Math.max(atr * 3.2, minRrMove))
+      : Math.max(targetMovePerUnit, minRrMove);
+    takeProfit = Math.round((p.entryPx + boundedMove) * 20) / 20;
+  } else if (Number.isFinite(atr) && atr > 0) {
+    takeProfit = p.posDir === "LONG" ? p.entryPx + atr * 2.5 : p.entryPx - atr * 2.5;
+  }
   const ed = evaluateDynamicExit({
     isLong: p.posDir === "LONG",
     entryPrice: p.entryPx,
@@ -147,6 +175,14 @@ function exitFromDynamic(
     timeframeMin: Math.max(1, Math.round(tfSec / 60)),
     chargeSegment,
     takeProfit,
+    brainParams: brain
+      ? {
+          beTriggerAtr: brain.beTriggerAtr,
+          beMinNetInr: brain.beMinNetInr,
+          trailTriggerAtr: brain.trailTriggerAtr,
+          trailAtrMult: brain.trailAtrMult,
+        }
+      : undefined,
   });
   if (ed.action === "EXIT_NOW") return { action: "EXIT", reason: ed.reason };
   if (ed.action === "PROTECT_PROFIT") return { action: "TRAIL", nextStop: ed.nextStopLoss, reason: ed.reason };
@@ -384,7 +420,7 @@ async function runSpotReplay(a: {
       charge_segment: chargeSegment,
       stop_method: `mean true range (14 bars) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses segment-aware calcCharges",
+      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (40 crypto / 160 other)",
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
@@ -468,6 +504,7 @@ async function runIndexOptionReplay(a: {
   }
   const lotProbe = probeCE.ok ? probeCE.unitsPerLot : probePE.ok ? probePE.unitsPerLot : 1;
 
+  const brain = getIndianMarketBrain(symbol);
   const cfg: ReplayConfig = {
     instrumentMode: "OPTION_LONG",
     initialCapital: risk.initialCapital,
@@ -479,34 +516,41 @@ async function runIndexOptionReplay(a: {
     allowFractional: false,
     maxLots: MAX_LOTS_INDEX,
     tick: 0.05,
-    stopAtrMult: 1.8,
-    minStopTicks: 8,
-    cooldownBarsAfterLoss: 6,
-    cooldownBarsAfterWin: 2,
+    stopAtrMult: brain ? brain.stopAtrMult : 1.4,
+    minStopTicks: brain ? brain.minStopTicks : 8,
+    cooldownBarsAfterLoss: brain ? brain.cooldownBarsAfterLoss : 5,
+    cooldownBarsAfterWin: brain ? brain.cooldownBarsAfterWin : 2,
     warmupBars: 25,
     sessionStartSec: main.sessionStartSec,
     sessionEndSec: main.sessionEndSec,
-    entryStartMin: 9 * 60 + 35,
-    entryEndMin: 14 * 60 + 45,
-    squareOffMin: 15 * 60 + 15,
+    entryStartMin: brain ? brain.entryStartMin : 9 * 60 + 30,
+    entryEndMin: brain ? brain.entryEndMin : 14 * 60 + 45,
+    squareOffMin: brain ? brain.squareOffMin : 15 * 60 + 15,
     allowShort: false,
     requireContractVolume: true,
-    spreadPct: 0.01,
-    slippagePct: 0.0025,
+    spreadPct: brain ? brain.replaySpreadPct : 0.01,
+    slippagePct: brain ? brain.replaySlippagePct : 0.0025,
     chargeFn: (side, turnover) => calcCharges("NFO_OPTIONS", side, turnover).total,
     dayKey: dayKeyOf,
     minuteOfDay: minuteOfDayOf,
   };
 
   const signals: SignalLogEntry[] = [];
+  const buildStrikeCandidates = (spotClose: number, direction: "LONG" | "SHORT") => {
+    const atm = Math.round(spotClose / step) * step;
+    const ot: "CE" | "PE" = direction === "LONG" ? "CE" : "PE";
+    const maxOtm = brain ? brain.maxOtmSteps : 2;
+    const out = [{ key: `${ot}|${atm}`, label: `${symbol} ${atm} ${ot}`, meta: { optionType: ot, strike: atm } }];
+    for (let sIdx = 1; sIdx <= maxOtm; sIdx++) {
+      const strike = direction === "LONG" ? atm + step * sIdx : atm - step * sIdx;
+      out.push({ key: `${ot}|${strike}`, label: `${symbol} ${strike} ${ot}`, meta: { optionType: ot, strike } });
+    }
+    return out;
+  };
   const hooks: ReplayHooks = {
-    decide: (_i, history, ctx) => decideFromHistory(history, tfSec, htf15, ctx.recentClosed, signals, true),
-    selectContract: (_i, history, dec) => {
-      const bar = history[history.length - 1];
-      const strike = Math.round(bar.close / step) * step;
-      const ot: "CE" | "PE" = dec.direction === "LONG" ? "CE" : "PE";
-      return { key: `${ot}|${strike}`, label: `${symbol} ${strike} ${ot}`, meta: { optionType: ot, strike } };
-    },
+    decide: (_i, history, ctx) => decideFromHistory(history, tfSec, htf15, ctx.recentClosed, signals, true, symbol),
+    selectContract: (_i, history, dec) => buildStrikeCandidates(history[history.length - 1].close, dec.direction)[0],
+    selectContracts: (_i, history, dec) => buildStrikeCandidates(history[history.length - 1].close, dec.direction),
     ensureSeries: async (c): Promise<SeriesResult> => {
       const ot = c.meta?.optionType as "CE" | "PE";
       const strike = Number(c.meta?.strike);
@@ -514,7 +558,8 @@ async function runIndexOptionReplay(a: {
       if (!rec.ok) return { ok: false, reason: `${rec.code}: ${rec.reason}` };
       return { ok: true, bars: rec.bars, unitsPerLot: rec.unitsPerLot };
     },
-    exitDecide: ({ contractBars, k, position }) => exitFromDynamic(contractBars, k, position, false, 1, tfSec, "NFO_OPTIONS"),
+    exitDecide: ({ contractBars, k, position }) =>
+      exitFromDynamic(contractBars, k, position, false, 1, tfSec, "NFO_OPTIONS", brain, risk.targetMode),
   };
 
   const result = await runReplay(main.candles as Bar[], cfg, hooks);
@@ -570,11 +615,15 @@ async function runIndexOptionReplay(a: {
       contract_selection: "ATM strike at closed decision bar; CE for LONG view, PE for SHORT view; expiry = earliest expiry on or after trade date (as-of-date, from instrument_master)",
       stop_method: `mean true range of the OPTION series (14 bars, minimum 4) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market of the option close at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses segment-aware calcCharges",
+      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (160 INR)",
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
       max_trades_per_day: risk.maxTradesPerDay,
+      target_mode: risk.targetMode,
+      market_brain: brain ? brain.symbol : "GENERIC",
+      skipped: result.skipped,
+      by_strategy: result.metrics.byStrategy,
       profit_factor_note: result.metrics.profitFactor === null ? "undefined: no losing trades" : null,
       provider: ANGEL_ONE_OPTION_PROVIDER.name,
     },

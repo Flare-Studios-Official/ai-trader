@@ -262,3 +262,61 @@ registerTest("crypto fee is fixed ₹20 per side (₹40 round-trip), independent
   assertEquals(sell, 20, "fixed ₹20 exit fee");
   assertEquals(bigBuy + sell, 40, "₹40 round-trip");
 });
+
+// 15. Manual accounting verification, MAE/MFE tracking, and multi-strike fallback.
+registerTest("manual accounting: exact gross, charges, net, MAE, MFE, and cash reconciliation", async () => {
+  const buy = calcCharges("NFO_OPTIONS", "BUY", 6500);
+  // brokerage 20, exchange 6500*0.000503=3.27, sebi 0.01, stamp 0.20, gst (20+3.27+0.01)*0.18=4.19 -> 27.67
+  assertEquals(buy.brokerage, 20);
+  assertEquals(buy.stt, 0);
+  assertEquals(buy.stamp, 0.2);
+
+  const bars = [0, 1, 2, 3, 4, 5, 6].map((i) => bar(i, 100, 102, 99, 101));
+  const optBars = [
+    bar(0, 100, 102, 98, 100),
+    bar(1, 100, 102, 98, 100),
+    bar(2, 100, 102, 98, 100),
+    bar(3, 100, 102, 98, 100),
+    bar(4, 100, 102, 98, 100),
+    bar(5, 100, 110, 97, 108), // entry at open=100, bar MFE=(110-100)*65=650, MAE=(97-100)*65=-195
+    bar(6, 108, 109, 107, 108), // exit at open=108
+  ];
+  const cfg = baseCfg({ unitsPerLot: 65, allowFractional: false, initialCapital: 30000, riskPerTradePct: 2.0, stopAtrMult: 1.5 });
+  const r = await runReplay(bars, cfg, {
+    decide: (i) => (i === 4 ? { direction: "LONG", regime: "STRONG_BULL", strategy: "TREND_PULLBACK", score: 80, reasons: ["test"] } : null),
+    selectContract: () => ({ key: "CE|25000", label: "NIFTY 25000 CE" }),
+    ensureSeries: async () => ({ ok: true, bars: optBars, unitsPerLot: 65 }),
+    exitDecide: ({ k }) => (k === 5 ? { action: "EXIT", reason: "TAKE_PROFIT" } : { action: "HOLD" }),
+  });
+  assertEquals(r.trades.length, 1);
+  const t = r.trades[0];
+  assertEquals(t.entryPx, 100);
+  assertEquals(t.exitPx, 108);
+  assertEquals(t.grossInr, 520); // (108 - 100) * 65
+  assertEquals(t.netInr, Math.round((520 - t.entryCharges - t.exitCharges) * 100) / 100);
+  assertEquals(t.mfeInr, 650);
+  assertEquals(t.maeInr, -195);
+  assertEquals(t.strategy, "TREND_PULLBACK");
+  assertEquals(r.finalCash, Math.round((30000 + t.netInr) * 100) / 100);
+});
+
+registerTest("selectContracts falls back from ATM to OTM1 when ATM 1-lot risk exceeds budget", async () => {
+  const bars = [0, 1, 2, 3, 4, 5, 6].map((i) => bar(i, 100, 101, 99, 100));
+  // ATM has ATR=10 -> 1-lot stopDist=10*1=10 -> 65*10 = 650 > 300 (1% of 30k)
+  // OTM1 has ATR=3 -> 1-lot stopDist=3*1=3 -> 65*3 = 195 <= 300 -> selected!
+  const atmBars = [0, 1, 2, 3, 4, 5, 6].map((i) => bar(i, 150, 155, 145, 150));
+  const otmBars = [0, 1, 2, 3, 4, 5, 6].map((i) => bar(i, 60, 61.5, 58.5, 60));
+  const cfg = baseCfg({ unitsPerLot: 65, allowFractional: false, initialCapital: 30000, riskPerTradePct: 1.0, stopAtrMult: 1.0 });
+  const r = await runReplay(bars, cfg, {
+    decide: (i) => (i === 4 ? { direction: "LONG", regime: "STRONG_BULL", strategy: "ORB_BREAKOUT", score: 82, reasons: ["test"] } : null),
+    selectContract: () => ({ key: "ATM", label: "ATM" }),
+    selectContracts: () => [
+      { key: "ATM", label: "NIFTY 25000 CE" },
+      { key: "OTM1", label: "NIFTY 25050 CE" },
+    ],
+    ensureSeries: async (c) => ({ ok: true, bars: c.key === "ATM" ? atmBars : otmBars, unitsPerLot: 65 }),
+    exitDecide: () => ({ action: "HOLD" }),
+  });
+  assertEquals(r.trades.length, 1);
+  assertEquals(r.trades[0].contractKey, "OTM1");
+});

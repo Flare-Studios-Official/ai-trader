@@ -6,6 +6,7 @@ import {
   type AICandidateContract,
 } from "./quantEngine.ts";
 import { evaluateEntryPolicy, getRiskProfilePct, selectRegimePolicy, type PolicySignal } from "./aiEntryPolicy.ts";
+import { getIndianMarketBrain, isStrategyAllowedForRegime, resolveTargetNetInr } from "./indianMarketBrains.ts";
 import type { CandleBar } from "./angelOne.ts";
 
 function assert(cond: boolean, msg = "") {
@@ -224,4 +225,98 @@ test("evaluateEntryPolicy qualifies WEAK_BULL as TREND_PULLBACK when confirmed a
     selectRegimePolicy("WEAK_BULL")
   );
   assertEquals(holdDecision.direction, "WAIT", "HOLD from engine must never be overridden");
+});
+
+test("Indian market brains configure NIFTY, BANKNIFTY, SENSEX, and BANKEX independently", () => {
+  const nifty = getIndianMarketBrain("NIFTY")!;
+  const bnf = getIndianMarketBrain("BANKNIFTY")!;
+  const sensex = getIndianMarketBrain("SENSEX")!;
+  const bankex = getIndianMarketBrain("BANKEX")!;
+
+  assertEquals(nifty.defaultLotSize, 65);
+  assertEquals(bnf.defaultLotSize, 30);
+  assertEquals(sensex.defaultLotSize, 20);
+  assertEquals(bankex.defaultLotSize, 30);
+
+  assertEquals(nifty.orbMinutes, 15);
+  assertEquals(bankex.orbMinutes, 30);
+  assertEquals(nifty.allowMeanReversion, true);
+  assertEquals(bankex.allowMeanReversion, false);
+
+  assertEquals(isStrategyAllowedForRegime("MEAN_REVERSION", "STRONG_BULL", nifty), false);
+  assertEquals(isStrategyAllowedForRegime("MEAN_REVERSION", "WEAK_BEAR", sensex), false);
+  assertEquals(isStrategyAllowedForRegime("MEAN_REVERSION", "SIDEWAYS", nifty), true);
+  assertEquals(isStrategyAllowedForRegime("MEAN_REVERSION", "SIDEWAYS", bankex), false);
+
+  assertEquals(resolveTargetNetInr(nifty, "200-300"), 260);
+  assertEquals(resolveTargetNetInr(nifty, "400-500"), 450);
+  assertEquals(resolveTargetNetInr(bnf, "AUTO"), bnf.defaultTargetNetInr);
+});
+
+test("getRiskProfilePct supports BALANCED and AGGRESSIVE aliases", () => {
+  assertEquals(getRiskProfilePct("BALANCED"), 1.5);
+  assertEquals(getRiskProfilePct("AGGRESSIVE"), 2.0);
+});
+
+test("evaluateEntryPolicy blocks MEAN_REVERSION in trending regimes", () => {
+  const sig: PolicySignal = {
+    signal: "SELL",
+    selectedStrategy: "MEAN_REVERSION",
+    buyScore: 69,
+    sellScore: 33,
+    marketRegime: "STRONG_BULL",
+    marketTrend: "BULLISH",
+    adx: 24,
+    chopIndex: 44,
+    ema9: 25963,
+    ema21: 25937,
+    vwap: 25902,
+    macdHist: 5.7,
+    rsi: 67,
+    atr: 20,
+    closePrice: 25970,
+    volRatio: 1.0,
+    rangeExpansion: 0.9,
+    bodyRatio: 0.45,
+    patternText: "BB+RSI Overbought Fade",
+    higherLowStaircase: true,
+    lowerHighStaircase: false,
+    hittingWall: false,
+    isExhausted: false,
+    decisionReason: "test mean rev in strong bull",
+    warnings: [],
+  };
+  const d = evaluateEntryPolicy(
+    { sig, minuteOfDay: 650, nowSec: 1765000000, recent: [], applySessionWindow: true },
+    selectRegimePolicy("STRONG_BULL", "NIFTY")
+  );
+  assertEquals(d.direction, "WAIT", "MEAN_REVERSION must be blocked in STRONG_BULL");
+});
+
+test("evaluateDynamicExit moves SL to charge-covered breakeven on profit", () => {
+  const bars = Array.from({ length: 20 }, (_, i) => ({
+    time: 1765000000 + i * 60,
+    open: 100 + i * 0.5,
+    high: 102 + i * 0.5,
+    low: 99 + i * 0.5,
+    close: 101 + i * 0.5,
+    volume: 1000,
+  }));
+  const dec = evaluateDynamicExit({
+    isLong: true,
+    entryPrice: 100,
+    livePrice: 107,
+    currentStopLoss: 94,
+    candles: bars,
+    isCrypto: false,
+    qty: 65,
+    usdInrRate: 85,
+    openedAtMs: 1765000000 * 1000,
+    nowMs: 1765000600 * 1000,
+    chargeSegment: "NFO_OPTIONS",
+    takeProfit: 112,
+    brainParams: { beTriggerAtr: 1.0, beMinNetInr: 160, trailTriggerAtr: 1.4, trailAtrMult: 0.55 },
+  });
+  assertEquals(dec.action, "PROTECT_PROFIT");
+  assert(dec.nextStopLoss > 100, `Expected breakeven SL > 100, got ${dec.nextStopLoss}`);
 });
