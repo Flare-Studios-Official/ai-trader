@@ -5,11 +5,41 @@ import {
   SearchInstrumentItem,
 } from '../types';
 
+const DEFAULT_SUPABASE_API = 'https://opmkursqgkqvqvlwtzin.supabase.co/functions/v1/trader-api';
+const GATEWAY_KEY_STORAGE = 'ai_trader_gateway_key';
+
 function getApiBase(): string {
-  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/about/ai-trader')) {
-    return '/about/ai-trader/api';
+  const envUrl = (import.meta as any)?.env?.VITE_API_BASE_URL;
+  if (typeof envUrl === 'string' && envUrl.trim()) {
+    return envUrl.trim().replace(/\/+$/, '');
+  }
+  if (typeof window !== 'undefined') {
+    if (window.location.pathname.startsWith('/about/ai-trader')) {
+      return '/about/ai-trader/api';
+    }
+    if (window.location.hostname.endsWith('github.io')) {
+      return DEFAULT_SUPABASE_API;
+    }
   }
   return '/api';
+}
+
+export function getStoredGatewayKey(): string {
+  try {
+    return typeof localStorage !== 'undefined' ? (localStorage.getItem(GATEWAY_KEY_STORAGE) || '').trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredGatewayKey(key: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const trimmed = key.trim();
+      if (trimmed) localStorage.setItem(GATEWAY_KEY_STORAGE, trimmed);
+      else localStorage.removeItem(GATEWAY_KEY_STORAGE);
+    }
+  } catch {}
 }
 
 export class ApiAuthError extends Error {
@@ -21,11 +51,15 @@ export class ApiAuthError extends Error {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const url = `${getApiBase()}${path}`;
+  const base = getApiBase();
+  const url = `${base}${path}`;
+  const isCrossOrigin = base.startsWith('http://') || base.startsWith('https://');
+  const gatewayKey = getStoredGatewayKey();
   const res = await fetch(url, {
-    credentials: 'include',
+    credentials: isCrossOrigin ? 'omit' : 'include',
     headers: {
       'Content-Type': 'application/json',
+      ...(gatewayKey ? { 'x-gateway-key': gatewayKey } : {}),
       ...(init?.headers || {}),
     },
     ...init,

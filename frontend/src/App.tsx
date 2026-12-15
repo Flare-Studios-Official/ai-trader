@@ -8,7 +8,7 @@ import {
   PositionsSubTab,
   SearchInstrumentItem,
 } from './types';
-import { ApiAuthError, fetchOverview, toggleAutoTrade } from './services/api';
+import { ApiAuthError, fetchOverview, getStoredGatewayKey, setStoredGatewayKey, toggleAutoTrade } from './services/api';
 import { TopHeader } from './components/TopHeader';
 import { BottomNav } from './components/BottomNav';
 import { HomeView } from './components/HomeView';
@@ -31,6 +31,7 @@ export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [authBlocked, setAuthBlocked] = useState(false);
+  const [gatewayKeyInput, setGatewayKeyInput] = useState(() => getStoredGatewayKey());
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     try {
       const saved = localStorage.getItem('ai_trader_active_tab');
@@ -154,6 +155,35 @@ export function App() {
             <>
               <div className="text-sm font-bold text-slate-900">Connection Notice</div>
               <p className="text-xs text-slate-500">{loadError}</p>
+              {authBlocked && !(typeof window !== 'undefined' && window.location.pathname.startsWith('/about/ai-trader')) && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setStoredGatewayKey(gatewayKeyInput);
+                    setAuthBlocked(false);
+                    setLoadError(null);
+                    refreshOverview();
+                  }}
+                  className="space-y-2 text-left"
+                >
+                  <label className="block text-[11px] font-semibold text-slate-600">
+                    Gateway Key
+                  </label>
+                  <input
+                    type="password"
+                    value={gatewayKeyInput}
+                    onChange={(e) => setGatewayKeyInput(e.target.value)}
+                    placeholder="Enter your AI Trader gateway key"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 text-xs focus:outline-none focus:ring-2 focus:ring-[#3F5BD9]/30"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full py-2 rounded-xl bg-[#3F5BD9] text-white text-xs font-bold"
+                  >
+                    Connect with Gateway Key
+                  </button>
+                </form>
+              )}
               <div className="flex flex-col gap-2">
                 <button
                   onClick={() => {
