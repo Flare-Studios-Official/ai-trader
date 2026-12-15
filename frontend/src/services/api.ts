@@ -12,6 +12,14 @@ function getApiBase(): string {
   return '/api';
 }
 
+export class ApiAuthError extends Error {
+  status = 401;
+  constructor(message = 'Authentication required') {
+    super(message);
+    this.name = 'ApiAuthError';
+  }
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${getApiBase()}${path}`;
   const res = await fetch(url, {
@@ -23,9 +31,8 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
   });
 
-  if (res.status === 401 && typeof window !== 'undefined' && window.location.pathname.startsWith('/about/ai-trader')) {
-    window.location.href = '/about/ai-trader';
-    throw new Error('Authentication required');
+  if (res.status === 401) {
+    throw new ApiAuthError('Authentication required — please sign in or retry cloud sync.');
   }
 
   const data = await res.json();

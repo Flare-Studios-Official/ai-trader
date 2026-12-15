@@ -40,6 +40,17 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   const quoteMap = new Map<string, MarketQuote>();
   for (const q of quotes) quoteMap.set(q.symbol, q);
 
+  const btcQ = quoteMap.get('BITCOIN');
+  const niftyQ = quoteMap.get('NIFTY');
+  const nowMs = Date.now();
+  const btcAgeSec = btcQ?.updated_at ? Math.max(0, Math.round((nowMs - Date.parse(btcQ.updated_at)) / 1000)) : 999;
+  const niftyAgeSec = niftyQ?.updated_at ? Math.max(0, Math.round((nowMs - Date.parse(niftyQ.updated_at)) / 1000)) : 999;
+  const isStaleFeed = btcAgeSec > 15 || (indianSession.isOpen && niftyAgeSec > 15);
+  const latestFeedIso = btcQ?.updated_at || niftyQ?.updated_at || '';
+  const latestFeedStr = latestFeedIso
+    ? new Date(latestFeedIso).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false })
+    : '—';
+
   const selectedLabel = account.selected_instrument || 'NIFTY';
 
   return (
@@ -117,7 +128,14 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
                 <AlertCircle className="w-3 h-3" /> Angel Data Unavailable
               </span>
             )}
-            <span className="tabular-nums">IST {indianSession.istTimeStr}</span>
+            {isStaleFeed && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                <AlertCircle className="w-3 h-3" /> Stale ({btcAgeSec}s)
+              </span>
+            )}
+            <span className="tabular-nums" title="Latest genuine market feed timestamp">
+              Feed {latestFeedStr} • IST {indianSession.istTimeStr}
+            </span>
           </div>
         </div>
 

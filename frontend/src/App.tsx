@@ -8,7 +8,7 @@ import {
   PositionsSubTab,
   SearchInstrumentItem,
 } from './types';
-import { fetchOverview, toggleAutoTrade } from './services/api';
+import { ApiAuthError, fetchOverview, toggleAutoTrade } from './services/api';
 import { TopHeader } from './components/TopHeader';
 import { BottomNav } from './components/BottomNav';
 import { HomeView } from './components/HomeView';
@@ -30,6 +30,7 @@ const INITIAL_CHART_TABS: ChartTabSpec[] = [
 export function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [authBlocked, setAuthBlocked] = useState(false);
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     try {
       const saved = localStorage.getItem('ai_trader_active_tab');
@@ -91,16 +92,21 @@ export function App() {
       const data = await fetchOverview(activeChartTab?.symbol);
       setOverview(data);
       setLoadError(null);
+      setAuthBlocked(false);
     } catch (e: any) {
+      if (e instanceof ApiAuthError || e?.status === 401) {
+        setAuthBlocked(true);
+      }
       setLoadError(e?.message || 'Unable to connect to cloud trading engine');
     }
   }, [activeChartTab?.symbol]);
 
   useEffect(() => {
+    if (authBlocked) return;
     refreshOverview();
     const iv = setInterval(refreshOverview, 1000);
     return () => clearInterval(iv);
-  }, [refreshOverview]);
+  }, [refreshOverview, authBlocked]);
 
   const openSymbolChart = (symbol: string, exchange: string, token: string, label?: string) => {
     const id = symbol;
@@ -148,12 +154,25 @@ export function App() {
             <>
               <div className="text-sm font-bold text-slate-900">Connection Notice</div>
               <p className="text-xs text-slate-500">{loadError}</p>
-              <button
-                onClick={refreshOverview}
-                className="w-full py-2 rounded-xl bg-[#3F5BD9] text-white text-xs font-bold"
-              >
-                Retry Cloud Sync
-              </button>
+              <div className="flex flex-col gap-2">
+                <button
+                  onClick={() => {
+                    setAuthBlocked(false);
+                    refreshOverview();
+                  }}
+                  className="w-full py-2 rounded-xl bg-[#3F5BD9] text-white text-xs font-bold"
+                >
+                  Retry Cloud Sync
+                </button>
+                {authBlocked && typeof window !== 'undefined' && window.location.pathname.startsWith('/about/ai-trader') && (
+                  <a
+                    href="/about/ai-trader"
+                    className="w-full py-2 rounded-xl border border-slate-200 text-slate-700 text-xs font-semibold block"
+                  >
+                    Re-open Sign-In Gate
+                  </a>
+                )}
+              </div>
             </>
           ) : (
             <div className="text-xs font-semibold text-slate-500 animate-pulse">
