@@ -424,7 +424,7 @@ export function computeAllocatedBudget(account: any): number {
 
 import { getIndianMarketBrain, isStrategyAllowedForRegime } from "./indianMarketBrains.ts";
 
-export const STRATEGY_VERSION = "v9_indian_quant";
+export const STRATEGY_VERSION = "v9.1_indian_quant";
 
 export type StrategyFamily =
   | 'ORB_BREAKOUT'
