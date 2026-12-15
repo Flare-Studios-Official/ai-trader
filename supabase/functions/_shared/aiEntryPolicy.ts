@@ -14,6 +14,8 @@
 //
 // Every blocker is returned as text, so the decision is explainable.
 
+import { getIndianMarketBrain } from "./indianMarketBrains.ts";
+
 export interface PolicySignal {
   signal: "BUY" | "SELL" | "HOLD";
   selectedStrategy?: string;
@@ -55,13 +57,15 @@ export interface PolicyConfig {
   sessionEndMin: number;
 }
 
-export type RiskProfileName = "CONSERVATIVE" | "MODERATE" | "RESEARCH";
+export type RiskProfileName = "CONSERVATIVE" | "BALANCED" | "MODERATE" | "AGGRESSIVE" | "RESEARCH";
 
 export function getRiskProfilePct(profile?: string): number {
   switch ((profile || "").toUpperCase()) {
     case "RESEARCH":
+    case "AGGRESSIVE":
       return 2.0;
     case "MODERATE":
+    case "BALANCED":
       return 1.5;
     case "CONSERVATIVE":
     default:
@@ -86,51 +90,64 @@ export const DEFAULT_POLICY: PolicyConfig = {
  * Adaptive strategy selection by detected market regime.
  * Keeps overtrading/cooldown guards intact while tuning conviction, extension, and breakout filters.
  */
-export function selectRegimePolicy(regime: string): PolicyConfig {
+export function selectRegimePolicy(regime: string, marketSymbol?: string): PolicyConfig {
+  const brain = getIndianMarketBrain(marketSymbol);
+  const base: PolicyConfig = brain
+    ? {
+        minWinnerScore: brain.minWinnerScore,
+        minMargin: brain.minMargin,
+        maxExtensionAtr: brain.maxExtensionAtr,
+        minBreakoutBody: brain.minBreakoutBody,
+        minBreakoutVolRatio: brain.minBreakoutVolRatio,
+        maxEntriesPer30m: brain.maxEntriesPer30m,
+        cooldownSecAfterLoss: brain.cooldownSecAfterLoss,
+        repeatLossWindowSec: brain.cooldownSecAfterLoss * 2,
+        sessionStartMin: brain.entryStartMin,
+        sessionEndMin: brain.entryEndMin,
+      }
+    : DEFAULT_POLICY;
+
   switch (regime) {
     case "STRONG_BULL":
     case "STRONG_BEAR":
       return {
-        ...DEFAULT_POLICY,
-        minWinnerScore: 66,
-        minMargin: 12,
-        maxExtensionAtr: 0.95,
-        minBreakoutBody: 0.48,
+        ...base,
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.1),
       };
     case "POSSIBLE_REVERSAL":
       return {
-        ...DEFAULT_POLICY,
-        minWinnerScore: 72,
-        minMargin: 14,
-        maxExtensionAtr: 1.0,
-        minBreakoutBody: 0.55,
+        ...base,
+        minWinnerScore: Math.max(base.minWinnerScore + 5, 70),
+        minMargin: Math.max(base.minMargin + 2, 13),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.05),
+        minBreakoutBody: Math.max(base.minBreakoutBody, 0.50),
       };
     case "HIGH_VOLATILITY":
       return {
-        ...DEFAULT_POLICY,
-        minWinnerScore: 74,
-        minMargin: 16,
-        maxExtensionAtr: 0.90,
-        minBreakoutBody: 0.58,
-        minBreakoutVolRatio: 1.15,
+        ...base,
+        minWinnerScore: Math.max(base.minWinnerScore + 4, 68),
+        minMargin: Math.max(base.minMargin + 2, 13),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.05),
+        minBreakoutBody: Math.max(base.minBreakoutBody, 0.52),
+        minBreakoutVolRatio: Math.max(base.minBreakoutVolRatio, 1.1),
       };
     case "WEAK_BULL":
     case "WEAK_BEAR":
       return {
-        ...DEFAULT_POLICY,
-        minWinnerScore: 68,
-        minMargin: 14,
-        maxExtensionAtr: 0.85,
+        ...base,
+        minWinnerScore: Math.max(base.minWinnerScore + 2, 65),
+        minMargin: Math.max(base.minMargin + 2, 12),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.0),
       };
     case "LOW_VOLATILITY":
       return {
-        ...DEFAULT_POLICY,
-        minWinnerScore: 76,
-        minMargin: 18,
-        maxExtensionAtr: 0.85,
+        ...base,
+        minWinnerScore: Math.max(base.minWinnerScore + 6, 70),
+        minMargin: Math.max(base.minMargin + 4, 14),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 0.9),
       };
     default:
-      return DEFAULT_POLICY;
+      return base;
   }
 }
 
@@ -145,7 +162,8 @@ export interface PolicyInput {
 
 export interface PolicyDecision {
   direction: "BUY" | "SELL" | "WAIT";
-  setupType: "MEAN_REVERSION" | "ORB_BREAKOUT" | "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
+  setupType: "MEAN_REVERSION" | "ORB_BREAKOUT" | "VWAP_RECLAIM" | "MOMENTUM_CONTINUATION" | "TREND_PULLBACK" | "BREAKOUT" | "FAILED_BREAKOUT_REVERSAL" | "NONE";
+  qualityTier: "HIGH" | "MEDIUM" | "LOW" | "NO_TRADE";
   score: number;
   margin: number;
   regime: string;
@@ -162,8 +180,8 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
   const isMeanRev = sig.selectedStrategy === "MEAN_REVERSION";
   const up = isMeanRev ? sig.signal === "BUY" : sig.buyScore >= sig.sellScore;
   const side: "BUY" | "SELL" = up ? "BUY" : "SELL";
-  const winner = isMeanRev ? 82 : up ? sig.buyScore : sig.sellScore;
-  const loser = isMeanRev ? 18 : up ? sig.sellScore : sig.buyScore;
+  const winner = up ? sig.buyScore : sig.sellScore;
+  const loser = up ? sig.sellScore : sig.buyScore;
   const margin = winner - loser;
 
   const pattern = sig.patternText.toLowerCase();
@@ -174,6 +192,8 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
       ? "MEAN_REVERSION"
       : sig.selectedStrategy === "ORB_BREAKOUT"
       ? "ORB_BREAKOUT"
+      : sig.selectedStrategy === "VWAP_RECLAIM"
+      ? "VWAP_RECLAIM"
       : sig.selectedStrategy === "MOMENTUM_EXPANSION"
       ? "MOMENTUM_CONTINUATION"
       : sig.selectedStrategy === "FAILED_BREAKOUT_REVERSAL"
@@ -188,6 +208,9 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
       ? "TREND_PULLBACK"
       : "MOMENTUM_CONTINUATION";
 
+  if (isMeanRev && sig.marketRegime !== "SIDEWAYS" && sig.marketRegime !== "LOW_VOLATILITY") {
+    blockers.push(`MEAN_REVERSION blocked in ${sig.marketRegime} regime (only allowed in SIDEWAYS/LOW_VOLATILITY)`);
+  }
   if (
     !isMeanRev &&
     (sig.marketRegime === "SIDEWAYS" ||
@@ -202,9 +225,9 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
     blockers.push("Engine and policy disagree on direction");
   }
 
-  if (winner < cfg.minWinnerScore) blockers.push(`Winner ${side} score ${winner} below ${cfg.minWinnerScore}`);
-  if (margin < cfg.minMargin) blockers.push(`Edge ${margin} points is below ${cfg.minMargin} (no clear winner)`);
-  else reasons.push(`${side} leads by ${margin} points (${winner} vs ${loser})`);
+  if (!isMeanRev && winner < cfg.minWinnerScore) blockers.push(`Winner ${side} score ${winner} below ${cfg.minWinnerScore}`);
+  if (!isMeanRev && margin < cfg.minMargin) blockers.push(`Edge ${margin} points is below ${cfg.minMargin} (no clear winner)`);
+  else reasons.push(isMeanRev ? `${side} Mean-Reversion (${sig.patternText})` : `${side} leads by ${margin} points (${winner} vs ${loser})`);
 
   // 2. Confirmation from independent indicators (mean-reversion intentionally fades extended indicators).
   const checks = [
@@ -273,9 +296,19 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
     }
   }
 
+  const passed = blockers.length === 0;
+  const qualityTier: PolicyDecision["qualityTier"] = !passed
+    ? "NO_TRADE"
+    : winner >= 78 && margin >= 16 && confirmations >= 3
+    ? "HIGH"
+    : winner >= 68 && confirmations >= 3
+    ? "MEDIUM"
+    : "LOW";
+
   return {
-    direction: blockers.length === 0 ? side : "WAIT",
-    setupType: blockers.length === 0 ? setupType : "NONE",
+    direction: passed ? side : "WAIT",
+    setupType: passed ? setupType : "NONE",
+    qualityTier,
     score: winner,
     margin,
     regime: sig.marketRegime,

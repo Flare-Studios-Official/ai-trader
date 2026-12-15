@@ -63,6 +63,8 @@ export interface ReplayConfig {
 export interface Decision {
   direction: View;
   regime: string;
+  strategy?: string;
+  qualityTier?: string;
   score: number;
   reasons: string[];
 }
@@ -102,6 +104,7 @@ export interface RecentTrade {
 export interface ReplayHooks {
   decide(i: number, history: Bar[], ctx: { tradesToday: number; recentClosed: RecentTrade[] }): Decision | null;
   selectContract(i: number, history: Bar[], decision: Decision): Contract | null;
+  selectContracts?(i: number, history: Bar[], decision: Decision): Contract[];
   ensureSeries(c: Contract): Promise<SeriesResult>;
   exitDecide(args: { contractBars: Bar[]; k: number; position: PositionView }): ExitDecision;
 }
@@ -123,7 +126,11 @@ export interface ClosedTrade {
   entryCharges: number;
   exitCharges: number;
   netInr: number;
+  maeInr: number;
+  mfeInr: number;
   regime: string;
+  strategy: string;
+  qualityTier: string;
   entryReasons: string[];
   barsHeld: number;
 }
@@ -142,7 +149,12 @@ export interface ReplayMetrics {
   expectancyInr: number;
   longestLosingStreak: number;
   totalChargesInr: number;
+  avgHoldBars: number;
+  recoveryFactor: number | null;
+  sharpeRatio: number | null;
+  sortinoRatio: number | null;
   byRegime: Record<string, { trades: number; netInr: number }>;
+  byStrategy: Record<string, { trades: number; wins: number; netInr: number; chargesInr: number }>;
 }
 
 export interface ReplayResult {
@@ -168,6 +180,8 @@ interface PendingEntry {
   contract: Contract;
   view: View;
   regime: string;
+  strategy: string;
+  qualityTier: string;
   reasons: string[];
   stopDist: number;
 }
@@ -186,7 +200,11 @@ interface OpenPosition {
   unitsPerLot: number;
   inv: number;
   entryCharges: number;
+  maeInr: number;
+  mfeInr: number;
   regime: string;
+  strategy: string;
+  qualityTier: string;
   entryReasons: string[];
 }
 
@@ -234,7 +252,7 @@ export function contractVolumeOk(bars: Bar[], k: number): boolean {
   return sum > 0;
 }
 
-export function computeMetrics(trades: ClosedTrade[], initialCapital: number, finalCash: number): ReplayMetrics {
+export function computeMetrics(trades: ClosedTrade[], initialCapital: number, finalCash: number, maxDrawdownInr = 0): ReplayMetrics {
   const wins = trades.filter((t) => t.netInr > 0);
   const losses = trades.filter((t) => t.netInr <= 0);
   const grossProfit = wins.reduce((s, t) => s + t.netInr, 0);
@@ -250,13 +268,41 @@ export function computeMetrics(trades: ClosedTrade[], initialCapital: number, fi
     }
   }
   const byRegime: Record<string, { trades: number; netInr: number }> = {};
+  const byStrategy: Record<string, { trades: number; wins: number; netInr: number; chargesInr: number }> = {};
   for (const t of trades) {
     const r = byRegime[t.regime] ?? { trades: 0, netInr: 0 };
     r.trades++;
     r.netInr = round2(r.netInr + t.netInr);
     byRegime[t.regime] = r;
+
+    const stKey = t.strategy || "UNKNOWN";
+    const st = byStrategy[stKey] ?? { trades: 0, wins: 0, netInr: 0, chargesInr: 0 };
+    st.trades++;
+    if (t.netInr > 0) st.wins++;
+    st.netInr = round2(st.netInr + t.netInr);
+    st.chargesInr = round2(st.chargesInr + t.entryCharges + t.exitCharges);
+    byStrategy[stKey] = st;
   }
   const net = round2(finalCash - initialCapital);
+  const avgHoldBars = trades.length ? Math.round((trades.reduce((s, t) => s + t.barsHeld, 0) / trades.length) * 10) / 10 : 0;
+  const recoveryFactor = maxDrawdownInr > 0 ? Math.round((net / maxDrawdownInr) * 100) / 100 : null;
+
+  let sharpeRatio: number | null = null;
+  let sortinoRatio: number | null = null;
+  if (trades.length >= 3) {
+    const rets = trades.map((t) => t.netInr / Math.max(1, initialCapital));
+    const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+    const variance = rets.reduce((s, r) => s + (r - mean) ** 2, 0) / (rets.length - 1);
+    const std = Math.sqrt(variance);
+    if (std > 0) sharpeRatio = Math.round(((mean / std) * Math.sqrt(trades.length)) * 100) / 100;
+    const down = rets.filter((r) => r < 0);
+    if (down.length >= 2) {
+      const downVar = down.reduce((s, r) => s + r ** 2, 0) / down.length;
+      const downStd = Math.sqrt(downVar);
+      if (downStd > 0) sortinoRatio = Math.round(((mean / downStd) * Math.sqrt(trades.length)) * 100) / 100;
+    }
+  }
+
   return {
     totalTrades: trades.length,
     wins: wins.length,
@@ -271,7 +317,12 @@ export function computeMetrics(trades: ClosedTrade[], initialCapital: number, fi
     expectancyInr: trades.length ? round2(net / trades.length) : 0,
     longestLosingStreak: longest,
     totalChargesInr: round2(trades.reduce((s, t) => s + t.entryCharges + t.exitCharges, 0)),
+    avgHoldBars,
+    recoveryFactor,
+    sharpeRatio,
+    sortinoRatio,
     byRegime,
+    byStrategy,
   };
 }
 
@@ -338,7 +389,11 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
       entryCharges: p.entryCharges,
       exitCharges,
       netInr: net,
+      maeInr: round2(p.maeInr),
+      mfeInr: round2(p.mfeInr),
       regime: p.regime,
+      strategy: p.strategy,
+      qualityTier: p.qualityTier,
       entryReasons: p.entryReasons,
       barsHeld: idx - p.entryIdx,
     };
@@ -411,7 +466,11 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
                 unitsPerLot,
                 inv,
                 entryCharges: ec,
+                maeInr: 0,
+                mfeInr: 0,
                 regime: pe.regime,
+                strategy: pe.strategy,
+                qualityTier: pe.qualityTier,
                 entryReasons: pe.reasons,
               };
               tradesPerDay.set(dayK, tradesToday + 1);
@@ -431,6 +490,12 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
       } else {
         const b = s.bars[k];
         const isLong = p.posDir === "LONG";
+        const favPx = isLong ? b.high : b.low;
+        const advPx = isLong ? b.low : b.high;
+        const barMfe = (favPx - p.entryPx) * (isLong ? 1 : -1) * p.qty * cfg.fxMult;
+        const barMae = (advPx - p.entryPx) * (isLong ? 1 : -1) * p.qty * cfg.fxMult;
+        if (barMfe > p.mfeInr) p.mfeInr = round2(barMfe);
+        if (barMae < p.maeInr) p.maeInr = round2(barMae);
         let exitPx: number | undefined;
         let exitReason = "";
         if (pendingExit !== undefined) {
@@ -513,33 +578,66 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
           if (dec.direction === "SHORT" && cfg.instrumentMode === "SPOT" && !cfg.allowShort) {
             skip("SHORT_NOT_PERMITTED");
           } else {
-            const c = hooks.selectContract(i, history, dec);
-            if (!c) {
+            const candidates = hooks.selectContracts
+              ? hooks.selectContracts(i, history, dec)
+              : (() => {
+                  const single = hooks.selectContract(i, history, dec);
+                  return single ? [single] : [];
+                })();
+            if (candidates.length === 0) {
               skip("NO_CONTRACT_FOR_SIGNAL");
             } else {
-              const s = await getSeries(c);
-              if (!s) {
-                skip("CONTRACT_DATA_UNAVAILABLE");
-              } else {
+              let chosen: { c: Contract; stopDist: number } | null = null;
+              let lastSkipReason = "CONTRACT_DATA_UNAVAILABLE";
+              const riskBudgetInr = (cash * cfg.riskPerTradePct) / 100;
+
+              for (const c of candidates) {
+                const s = await getSeries(c);
+                if (!s) {
+                  lastSkipReason = "CONTRACT_DATA_UNAVAILABLE";
+                  continue;
+                }
                 const k = s.idx.get(bar.time);
                 if (k === undefined) {
-                  skip("DECISION_BAR_NOT_IN_CONTRACT");
-                } else if (cfg.requireContractVolume && !contractVolumeOk(s.bars, k)) {
-                  skip("ILLIQUID_CONTRACT");
-                } else {
-                  const atr = meanTrueRange(s.bars, k, 14, cfg.atrMinTr ?? 4);
-                  if (!Number.isFinite(atr) || atr <= 0) {
-                    skip("ATR_UNAVAILABLE");
-                  } else {
-                    pendingEntry = {
-                      contract: c,
-                      view: dec.direction,
-                      regime: dec.regime,
-                      reasons: dec.reasons,
-                      stopDist: atr * cfg.stopAtrMult,
-                    };
+                  lastSkipReason = "DECISION_BAR_NOT_IN_CONTRACT";
+                  continue;
+                }
+                if (cfg.requireContractVolume && !contractVolumeOk(s.bars, k)) {
+                  lastSkipReason = "ILLIQUID_CONTRACT";
+                  continue;
+                }
+                const atr = meanTrueRange(s.bars, k, 14, cfg.atrMinTr ?? 4);
+                if (!Number.isFinite(atr) || atr <= 0) {
+                  lastSkipReason = "ATR_UNAVAILABLE";
+                  continue;
+                }
+                const stopDist = Math.max(atr * cfg.stopAtrMult, cfg.minStopTicks * cfg.tick);
+                // Check 1-lot affordability on closed bar k when multiple candidate strikes exist
+                if (candidates.length > 1 && !cfg.allowFractional) {
+                  const unitsPerLot = s.unitsPerLot > 0 ? s.unitsPerLot : cfg.unitsPerLot;
+                  const oneLotRisk = stopDist * unitsPerLot * cfg.fxMult;
+                  const oneLotCost = s.bars[k].close * unitsPerLot * cfg.fxMult * 1.02;
+                  if (oneLotRisk > riskBudgetInr || oneLotCost > cash) {
+                    lastSkipReason = "INSUFFICIENT_RISK_BUDGET_OR_CASH";
+                    continue;
                   }
                 }
+                chosen = { c, stopDist: atr * cfg.stopAtrMult };
+                break;
+              }
+
+              if (!chosen) {
+                skip(lastSkipReason);
+              } else {
+                pendingEntry = {
+                  contract: chosen.c,
+                  view: dec.direction,
+                  regime: dec.regime,
+                  strategy: dec.strategy || "UNKNOWN",
+                  qualityTier: dec.qualityTier || "MEDIUM",
+                  reasons: dec.reasons,
+                  stopDist: chosen.stopDist,
+                };
               }
             }
           }
@@ -566,7 +664,7 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
   return {
     trades,
     finalCash: cash,
-    metrics: computeMetrics(trades, cfg.initialCapital, cash),
+    metrics: computeMetrics(trades, cfg.initialCapital, cash, maxDdInr),
     skipped,
     unavailableContracts: Array.from(unavailable.entries()).map(([key, reason]) => ({ key, reason })),
     missingContractBars,
