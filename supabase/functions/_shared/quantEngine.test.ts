@@ -80,7 +80,6 @@ test("Indian risk sizing rejects 1-lot option when risk exceeds 1% of ₹30,000 
     risk_per_trade_pct: 1,
   };
 
-  // instAtr = 40 * 0.5 = 20; slPts = 20 * 1.85 = 37; 1-lot risk = 37 * 75 + 60 = ₹2,835 > ₹300 * 1.15
   const ev = evaluateSmartScalpTrade(sig as any, account, candidate, 86, false);
   assertEquals(ev.decision, "REJECTED", "must reject when 1 lot exceeds ₹300 risk budget");
   assert(ev.reason.includes("exceeds configured risk budget"), `reason should explain budget: ${ev.reason}`);
@@ -319,4 +318,53 @@ test("evaluateDynamicExit moves SL to charge-covered breakeven on profit", () =>
   });
   assertEquals(dec.action, "PROTECT_PROFIT");
   assert(dec.nextStopLoss > 100, `Expected breakeven SL > 100, got ${dec.nextStopLoss}`);
+});
+
+test("V9.2 allows TREND_CONTINUATION in WEAK_BULL and RANGE_BREAKOUT in SIDEWAYS", () => {
+  const contSig: PolicySignal = {
+    signal: "BUY",
+    selectedStrategy: "TREND_CONTINUATION",
+    buyScore: 68,
+    sellScore: 32,
+    marketRegime: "WEAK_BULL",
+    marketTrend: "BULLISH",
+    adx: 20,
+    chopIndex: 52,
+    ema9: 25510,
+    ema21: 25490,
+    vwap: 25480,
+    macdHist: 1.8,
+    rsi: 56,
+    atr: 25,
+    closePrice: 25525,
+    volRatio: 1.1,
+    rangeExpansion: 1.0,
+    bodyRatio: 0.48,
+    patternText: "Bull Continuation",
+    higherLowStaircase: true,
+    lowerHighStaircase: false,
+    hittingWall: false,
+    isExhausted: false,
+    decisionReason: "test cont",
+    warnings: [],
+  };
+  const dCont = evaluateEntryPolicy(
+    { sig: contSig, minuteOfDay: 650, nowSec: 1765000000, recent: [], applySessionWindow: true },
+    selectRegimePolicy("WEAK_BULL", "NIFTY")
+  );
+  assertEquals(dCont.direction, "BUY");
+  assertEquals(dCont.setupType, "TREND_CONTINUATION");
+
+  const rbSig: PolicySignal = {
+    ...contSig,
+    selectedStrategy: "RANGE_BREAKOUT",
+    marketRegime: "SIDEWAYS",
+    patternText: "Range Breakout",
+  };
+  const dRb = evaluateEntryPolicy(
+    { sig: rbSig, minuteOfDay: 650, nowSec: 1765000000, recent: [], applySessionWindow: true },
+    selectRegimePolicy("SIDEWAYS", "NIFTY")
+  );
+  assertEquals(dRb.direction, "BUY");
+  assertEquals(dRb.setupType, "RANGE_BREAKOUT");
 });

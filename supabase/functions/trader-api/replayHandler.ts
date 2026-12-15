@@ -49,6 +49,8 @@ interface Risk {
   maxDailyLossInr: number;
   maxTradesPerDay: number;
   targetMode: string;
+  spreadMult: number;
+  slippageMult: number;
 }
 
 interface SignalLogEntry {
@@ -74,7 +76,6 @@ const refuse = (code: string, message: string, details: Record<string, unknown> 
 function buildRisk(account: any, body: any): Risk {
   const req = Number(body?.initial_capital);
   const initialCapital = Number.isFinite(req) && req >= 10000 ? req : 30000;
-  // Default to CONSERVATIVE (1%) unless an explicit risk_profile is passed (never silently inherit 25% DB test values)
   const profilePct = body?.risk_profile ? getRiskProfilePct(String(body.risk_profile)) : 1.0;
   const reqDailyLoss = Number(body?.max_daily_loss_inr);
   const maxDailyLossInr = Number.isFinite(reqDailyLoss) && reqDailyLoss >= 100
@@ -84,9 +85,18 @@ function buildRisk(account: any, body: any): Risk {
     initialCapital,
     riskPerTradePct: clamp(profilePct, 0.25, 2.5),
     maxDailyLossInr,
-    maxTradesPerDay: clamp(Math.round(Number(body?.max_trades_per_day || 15)), 1, 50),
+    maxTradesPerDay: clamp(Math.round(Number(body?.max_trades_per_day || 20)), 1, 50),
     targetMode: String(body?.target_mode || "AUTO").toUpperCase(),
+    spreadMult: clamp(Number(body?.spread_mult || 1), 0.5, 5),
+    slippageMult: clamp(Number(body?.slippage_mult || 1), 0.5, 5),
   };
+}
+
+interface DiagnosticCounters {
+  barsEvaluated: number;
+  candidateSignals: number;
+  acceptedSignals: number;
+  blockerCounts: Map<string, number>;
 }
 
 /** Shared decision: computeSmartScalpSignal + evaluateEntryPolicy on CLOSED bars only. */
@@ -97,16 +107,25 @@ function decideFromHistory(
   recent: Array<{ view: "LONG" | "SHORT"; netInr: number; entryTimeSec: number; exitTimeSec: number }>,
   log: SignalLogEntry[],
   applySessionWindow: boolean,
-  marketSymbol?: string
+  marketSymbol?: string,
+  diag?: DiagnosticCounters
 ): Decision | null {
   const bar = history[history.length - 1];
-  // Only 15m candles that closed at or before the current bar's close (no future data).
   const slice15 = htf15.filter((c) => c.time + 900 <= bar.time + tfSec);
   const sig = computeSmartScalpSignal(history as CandleBar[], bar.close, slice15, marketSymbol);
   const pol = evaluateEntryPolicy(
     { sig, minuteOfDay: minuteOfDayOf(bar.time), nowSec: bar.time, recent, applySessionWindow },
     selectRegimePolicy(sig.marketRegime, marketSymbol)
   );
+  if (diag) {
+    diag.barsEvaluated++;
+    if (sig.signal !== "HOLD") diag.candidateSignals++;
+    if (pol.direction !== "WAIT") diag.acceptedSignals++;
+    for (const b of pol.blockers) {
+      const norm = b.replace(/\d+(\.\d+)?/g, "#");
+      diag.blockerCounts.set(norm, (diag.blockerCounts.get(norm) ?? 0) + 1);
+    }
+  }
   if (log.length < SIGNAL_LOG_CAP) {
     log.push({
       time: new Date(bar.time * 1000).toISOString(),
@@ -268,7 +287,6 @@ export async function handleReplayRun(
   if (!account) return jsonResponse({ ok: false, error: "Account not found" }, 404);
   const risk = buildRisk(account, body);
 
-  // ---------- Bitcoin (24/7 spot) ----------
   if (isCrypto) {
     const [main, m15] = await Promise.all([
       fetchBitcoinHistoricalCandlesForDate(dateYmd, tf),
@@ -289,13 +307,11 @@ export async function handleReplayRun(
     });
   }
 
-  // ---------- Index options ----------
   const core = CORE_INDICES[symbol];
   if (core) {
     return runIndexOptionReplay({ supabase, account, risk, symbol, core, dateYmd, tf, tfSec });
   }
 
-  // ---------- Cash equities (spot) ----------
   const spec = await resolveSpec(symbol);
   if (!spec) return jsonResponse({ ok: false, error: `Unknown instrument '${symbol}'` }, 404);
   if (spec.instrumenttype !== "EQ") {
@@ -368,8 +384,8 @@ async function runSpotReplay(a: {
     squareOffMin: isCrypto ? null : 15 * 60 + 15,
     allowShort: isCrypto,
     requireContractVolume: false,
-    spreadPct: isCrypto ? 0.0005 : 0.001,
-    slippagePct: 0.0005,
+    spreadPct: (isCrypto ? 0.0005 : 0.001) * risk.spreadMult,
+    slippagePct: 0.0005 * risk.slippageMult,
     chargeFn: (side, turnover) => calcCharges(chargeSegment, side, turnover).total,
     dayKey: dayKeyOf,
     minuteOfDay: minuteOfDayOf,
@@ -486,7 +502,6 @@ async function runIndexOptionReplay(a: {
     return rec;
   }
 
-  // Probe: at least one of ATM CE or PE at session open must be real and usable.
   const probeAtm = Math.round(sessionCandles[0].open / step) * step;
   const probeCE = await loadOption("CE", probeAtm);
   const probePE = await loadOption("PE", probeAtm);
@@ -528,27 +543,29 @@ async function runIndexOptionReplay(a: {
     squareOffMin: brain ? brain.squareOffMin : 15 * 60 + 15,
     allowShort: false,
     requireContractVolume: true,
-    spreadPct: brain ? brain.replaySpreadPct : 0.01,
-    slippagePct: brain ? brain.replaySlippagePct : 0.0025,
+    spreadPct: (brain ? brain.replaySpreadPct : 0.01) * risk.spreadMult,
+    slippagePct: (brain ? brain.replaySlippagePct : 0.0025) * risk.slippageMult,
     chargeFn: (side, turnover) => calcCharges("NFO_OPTIONS", side, turnover).total,
     dayKey: dayKeyOf,
     minuteOfDay: minuteOfDayOf,
   };
 
   const signals: SignalLogEntry[] = [];
+  const diag: DiagnosticCounters = { barsEvaluated: 0, candidateSignals: 0, acceptedSignals: 0, blockerCounts: new Map() };
   const buildStrikeCandidates = (spotClose: number, direction: "LONG" | "SHORT") => {
     const atm = Math.round(spotClose / step) * step;
     const ot: "CE" | "PE" = direction === "LONG" ? "CE" : "PE";
     const maxOtm = brain ? brain.maxOtmSteps : 2;
-    const out = [{ key: `${ot}|${atm}`, label: `${symbol} ${atm} ${ot}`, meta: { optionType: ot, strike: atm } }];
+    const minPrem = brain ? brain.minOptionPremiumInr : 25;
+    const out = [{ key: `${ot}|${atm}`, label: `${symbol} ${atm} ${ot}`, meta: { optionType: ot, strike: atm, minPremium: minPrem } }];
     for (let sIdx = 1; sIdx <= maxOtm; sIdx++) {
       const strike = direction === "LONG" ? atm + step * sIdx : atm - step * sIdx;
-      out.push({ key: `${ot}|${strike}`, label: `${symbol} ${strike} ${ot}`, meta: { optionType: ot, strike } });
+      out.push({ key: `${ot}|${strike}`, label: `${symbol} ${strike} ${ot}`, meta: { optionType: ot, strike, minPremium: minPrem } });
     }
     return out;
   };
   const hooks: ReplayHooks = {
-    decide: (_i, history, ctx) => decideFromHistory(history, tfSec, htf15, ctx.recentClosed, signals, true, symbol),
+    decide: (_i, history, ctx) => decideFromHistory(history, tfSec, htf15, ctx.recentClosed, signals, true, symbol, diag),
     selectContract: (_i, history, dec) => buildStrikeCandidates(history[history.length - 1].close, dec.direction)[0],
     selectContracts: (_i, history, dec) => buildStrikeCandidates(history[history.length - 1].close, dec.direction),
     ensureSeries: async (c): Promise<SeriesResult> => {
@@ -612,10 +629,10 @@ async function runIndexOptionReplay(a: {
       charge_schedule: "ASSUMED. See replayCharges.ts (NFO options). Verify against current broker and exchange schedules.",
       charge_segment: "NFO_OPTIONS",
       lot_size_source: "instrument_master (current scrip master). Historical lot-size changes are not modelled.",
-      contract_selection: "ATM strike at closed decision bar; CE for LONG view, PE for SHORT view; expiry = earliest expiry on or after trade date (as-of-date, from instrument_master)",
+      contract_selection: "ATM to OTM4 strike fallback at closed decision bar within risk budget; CE for LONG view, PE for SHORT view; expiry = earliest expiry on or after trade date",
       stop_method: `mean true range of the OPTION series (14 bars, minimum 4) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
       drawdown_basis: "mark-to-market of the option close at bar closes, excluding estimated exit charges",
-      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses a fixed profit-threshold estimate (160 INR)",
+      dynamic_exit_charge_estimate: "quantEngine.evaluateDynamicExit uses segment-aware calcCharges",
       capital: risk.initialCapital,
       risk_per_trade_pct: risk.riskPerTradePct,
       max_daily_loss_inr: risk.maxDailyLossInr,
@@ -624,6 +641,16 @@ async function runIndexOptionReplay(a: {
       market_brain: brain ? brain.symbol : "GENERIC",
       skipped: result.skipped,
       by_strategy: result.metrics.byStrategy,
+      diagnostics: {
+        bars_evaluated: diag.barsEvaluated,
+        candidate_signals: diag.candidateSignals,
+        accepted_signals: diag.acceptedSignals,
+        executed_trades: result.trades.length,
+        top_missed_reasons: Array.from(diag.blockerCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([reason, count]) => ({ reason, count })),
+      },
       profit_factor_note: result.metrics.profitFactor === null ? "undefined: no losing trades" : null,
       provider: ANGEL_ONE_OPTION_PROVIDER.name,
     },

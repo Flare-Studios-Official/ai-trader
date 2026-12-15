@@ -224,11 +224,6 @@ export function sellFill(cfg: ReplayConfig, px: number): number {
   return roundTick(cfg, px * (1 - cfg.spreadPct / 2 - cfg.slippagePct), "DOWN");
 }
 
-/**
- * Mean true range over up to `period` bars ending at endIdx. Uses only bars <= endIdx.
- * Returns NaN when fewer than `minTr` true-range values are available. Simple mean, not Wilder, so
- * option series that start at 09:15 still produce a stop distance once a few bars exist.
- */
 export function meanTrueRange(bars: Bar[], endIdx: number, period = 14, minTr = 4): number {
   if (endIdx < 1) return NaN;
   const start = Math.max(1, endIdx - period + 1);
@@ -364,7 +359,6 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
     return entry;
   }
 
-  // Settles a position at exitPx. Pure: returns the figures, the caller updates state.
   function settle(p: OpenPosition, exitPx: number, reason: string, timeSec: number, idx: number) {
     const sg = p.posDir === "LONG" ? 1 : -1;
     const gross = round2((exitPx - p.entryPx) * sg * p.qty * cfg.fxMult);
@@ -405,7 +399,6 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
     const dayK = cfg.dayKey(bar.time);
     const inSession = bar.time >= cfg.sessionStartSec && bar.time < cfg.sessionEndSec;
 
-    // 1. Execute a pending entry at this bar's OPEN (decision was made on bar i-1, closed).
     if (pendingEntry !== undefined && pos === undefined) {
       const pe = pendingEntry;
       pendingEntry = undefined;
@@ -434,7 +427,6 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
           const riskBudgetInr = (cash * cfg.riskPerTradePct) / 100;
           const unitsPerLot = s.unitsPerLot > 0 ? s.unitsPerLot : cfg.unitsPerLot;
           const lotOk = unitsPerLot > 0;
-          // 2% buffer on cash so brokerage and charges still fit.
           let units = Math.min(riskBudgetInr / riskPerUnitInr, cash / (unitCostInr * 1.02));
           units = Math.min(units, cfg.maxLots * unitsPerLot);
           const qty = !lotOk
@@ -480,7 +472,6 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
       }
     }
 
-    // 2. Manage the open position on this bar: pending exit, stop, then closed-bar evaluation.
     if (pos !== undefined) {
       const p = pos;
       const s = series.get(p.contractKey);
@@ -536,14 +527,12 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
             pendingExit = ed.reason ?? "DYNAMIC_EXIT";
           } else if (ed.action === "TRAIL" && ed.nextStop !== undefined) {
             const ns = roundTick(cfg, ed.nextStop, isLong ? "DOWN" : "UP");
-            // Never loosen the stop.
             if (isLong ? ns > p.stop : ns < p.stop) p.stop = ns;
           }
         }
       }
     }
 
-    // 3. Mark-to-market equity and drawdown at this bar's close.
     let equity = cash;
     if (pos !== undefined) {
       const s = series.get(pos.contractKey);
@@ -559,7 +548,6 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
       maxDdPct = peakEquity > 0 ? Math.round((dd / peakEquity) * 10000) / 100 : 0;
     }
 
-    // 4. Decide on closed bar i. Entry (if any) executes at bar i+1's open.
     if (inSession && pos === undefined && pendingEntry === undefined && i >= cfg.warmupBars && i + 1 < bars.length) {
       const mins = cfg.minuteOfDay(bar.time);
       const tradesToday = tradesPerDay.get(dayK) ?? 0;
@@ -589,35 +577,41 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
             } else {
               let chosen: { c: Contract; stopDist: number } | null = null;
               let lastSkipReason = "CONTRACT_DATA_UNAVAILABLE";
+              let sawRiskSkip = false;
               const riskBudgetInr = (cash * cfg.riskPerTradePct) / 100;
 
               for (const c of candidates) {
                 const s = await getSeries(c);
                 if (!s) {
-                  lastSkipReason = "CONTRACT_DATA_UNAVAILABLE";
+                  if (!sawRiskSkip) lastSkipReason = "CONTRACT_DATA_UNAVAILABLE";
                   continue;
                 }
                 const k = s.idx.get(bar.time);
                 if (k === undefined) {
-                  lastSkipReason = "DECISION_BAR_NOT_IN_CONTRACT";
+                  if (!sawRiskSkip) lastSkipReason = "DECISION_BAR_NOT_IN_CONTRACT";
                   continue;
                 }
                 if (cfg.requireContractVolume && !contractVolumeOk(s.bars, k)) {
-                  lastSkipReason = "ILLIQUID_CONTRACT";
+                  if (!sawRiskSkip) lastSkipReason = "ILLIQUID_CONTRACT";
+                  continue;
+                }
+                const minPrem = Number(c.meta?.minPremium || 0);
+                if (minPrem > 0 && s.bars[k].close < minPrem) {
+                  if (!sawRiskSkip) lastSkipReason = "PREMIUM_BELOW_MIN";
                   continue;
                 }
                 const atr = meanTrueRange(s.bars, k, 14, cfg.atrMinTr ?? 4);
                 if (!Number.isFinite(atr) || atr <= 0) {
-                  lastSkipReason = "ATR_UNAVAILABLE";
+                  if (!sawRiskSkip) lastSkipReason = "ATR_UNAVAILABLE";
                   continue;
                 }
                 const stopDist = Math.max(atr * cfg.stopAtrMult, cfg.minStopTicks * cfg.tick);
-                // Check 1-lot affordability on closed bar k when multiple candidate strikes exist
                 if (candidates.length > 1 && !cfg.allowFractional) {
                   const unitsPerLot = s.unitsPerLot > 0 ? s.unitsPerLot : cfg.unitsPerLot;
                   const oneLotRisk = stopDist * unitsPerLot * cfg.fxMult;
                   const oneLotCost = s.bars[k].close * unitsPerLot * cfg.fxMult * 1.02;
                   if (oneLotRisk > riskBudgetInr || oneLotCost > cash) {
+                    sawRiskSkip = true;
                     lastSkipReason = "INSUFFICIENT_RISK_BUDGET_OR_CASH";
                     continue;
                   }
@@ -646,7 +640,6 @@ export async function runReplay(bars: Bar[], cfg: ReplayConfig, hooks: ReplayHoo
     }
   }
 
-  // End of data: close any open position at the last available contract close. Labelled explicitly.
   if (pos !== undefined) {
     const p = pos;
     const s = series.get(p.contractKey);
