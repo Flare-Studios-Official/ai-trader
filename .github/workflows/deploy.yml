@@ -91,5 +91,5 @@ jobs:
           fi
           for fn in trader-api trading-engine sync-instruments; do
             echo "Deploying Edge Function: $fn"
-            supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_ID" --no-verify-jwt --use-api
+            supabase functions deploy "$fn" --project-ref "$SUPABASE_PROJECT_ID" --no-verify-jwt --use-api --yes
           done
