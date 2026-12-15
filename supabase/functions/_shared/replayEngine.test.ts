@@ -320,3 +320,51 @@ registerTest("selectContracts falls back from ATM to OTM1 when ATM 1-lot risk ex
   assertEquals(r.trades.length, 1);
   assertEquals(r.trades[0].contractKey, "OTM1");
 });
+
+registerTest("computeTarget fills TARGET_HIT intrabar and gives STOP_HIT pessimistic priority", async () => {
+  const bars = [
+    bar(0, 100, 101, 99, 100),
+    bar(1, 100, 101, 99, 100),
+    bar(2, 100, 101, 99, 100),
+    bar(3, 100, 101, 99, 100),
+    bar(4, 100, 101, 99, 100),
+    bar(5, 100, 107, 99.5, 102), // hits target=106 intrabar even though close=102
+    bar(6, 102, 103, 101, 102),
+  ];
+  const optBars = [
+    bar(0, 100, 101, 99, 100),
+    bar(1, 100, 101, 99, 100),
+    bar(2, 100, 101, 99, 100),
+    bar(3, 100, 101, 99, 100),
+    bar(4, 100, 101, 99, 100),
+    bar(5, 100, 107, 99.5, 102),
+    bar(6, 102, 103, 101, 102),
+  ];
+  const cfg = baseCfg({ unitsPerLot: 65, allowFractional: false, initialCapital: 30000, riskPerTradePct: 1.5, stopAtrMult: 1.0 });
+  const r = await runReplay(bars, cfg, {
+    decide: (i) => (i === 4 ? { direction: "LONG", regime: "STRONG_BULL", strategy: "RANGE_BREAKOUT", score: 85, reasons: ["tp"] } : null),
+    selectContract: () => ({ key: "OPT", label: "NIFTY 25000 CE" }),
+    ensureSeries: async () => ({ ok: true, bars: optBars, unitsPerLot: 65 }),
+    computeTarget: ({ entryPx }) => entryPx + 6,
+    exitDecide: () => ({ action: "HOLD" }),
+  });
+  assertEquals(r.trades.length, 1);
+  assertEquals(r.trades[0].exitReason, "TARGET_HIT");
+  assertEquals(r.trades[0].exitPx, 106);
+
+  // Pessimistic tie-break: if both low <= stop and high >= target on same bar, STOP_HIT wins
+  const conflictOpt = [
+    ...optBars.slice(0, 5),
+    bar(5, 100, 108, 95, 102), // hits both stop (~98) and target (106)
+    bar(6, 102, 103, 101, 102),
+  ];
+  const r2 = await runReplay(bars, cfg, {
+    decide: (i) => (i === 4 ? { direction: "LONG", regime: "STRONG_BULL", strategy: "RANGE_BREAKOUT", score: 85, reasons: ["tp"] } : null),
+    selectContract: () => ({ key: "OPT", label: "NIFTY 25000 CE" }),
+    ensureSeries: async () => ({ ok: true, bars: conflictOpt, unitsPerLot: 65 }),
+    computeTarget: ({ entryPx }) => entryPx + 6,
+    exitDecide: () => ({ action: "HOLD" }),
+  });
+  assertEquals(r2.trades.length, 1);
+  assertEquals(r2.trades[0].exitReason, "STOP_HIT");
+});
