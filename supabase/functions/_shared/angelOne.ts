@@ -333,6 +333,7 @@ export async function fetchAngelCandles(
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
+      await throttleAngelHist();
       const res = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/historical/v1/getCandleData`, {
         method: "POST",
         headers: buildAngelHeaders(auth.apiKey, auth.jwt),
@@ -421,10 +422,6 @@ export async function fetchAngelCandles(
   return { ok: false, error: "Historical candle fetch exhausted retries" };
 }
 
-/**
- * Fetches upcoming distinct OPTIDX expiries for an index using cursor stepping
- * so dense strike chains never truncate later expiries under PostgREST row limits.
- */
 export async function fetchUpcomingExpiries(
   supabase: SupabaseClient,
   underlying: string,
@@ -457,10 +454,25 @@ export async function fetchUpcomingExpiries(
   return expiries;
 }
 
-/**
- * Fetches actual historical intraday candles for a specific IST date (YYYY-MM-DD)
- * plus prior warmup days for indicator initialization (EMA200/V12), strictly cut off at dateYmd 15:30 IST.
- */
+const ANGEL_HIST_CACHE = new Map<string, { ok: true; candles: CandleBar[]; sessionStartSec: number; sessionEndSec: number; cachedAt: number }>();
+const ANGEL_TELEMETRY = {
+  histRequests: 0,
+  histCacheHits: 0,
+  rateLimitErrors: 0,
+  lastError: null as string | null,
+  lastSuccessAt: null as string | null,
+};
+export function getAngelTelemetry() {
+  return { ...ANGEL_TELEMETRY, cacheEntries: ANGEL_HIST_CACHE.size };
+}
+let lastAngelHistCallMs = 0;
+async function throttleAngelHist() {
+  const now = Date.now();
+  const wait = 400 - (now - lastAngelHistCallMs);
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastAngelHistCallMs = Date.now();
+}
+
 export async function fetchAngelHistoricalCandlesForDate(
   supabase: SupabaseClient,
   exchange: string,
@@ -468,6 +480,13 @@ export async function fetchAngelHistoricalCandlesForDate(
   dateYmd: string,
   timeframe: string = "5m"
 ): Promise<{ ok: true; candles: CandleBar[]; sessionStartSec: number; sessionEndSec: number } | { ok: false; error: string }> {
+  ANGEL_TELEMETRY.histRequests++;
+  const cacheKey = `${exchange}|${token}|${dateYmd}|${timeframe}`;
+  const cached = ANGEL_HIST_CACHE.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < 10 * 60 * 1000) {
+    ANGEL_TELEMETRY.histCacheHits++;
+    return { ok: true, candles: cached.candles, sessionStartSec: cached.sessionStartSec, sessionEndSec: cached.sessionEndSec };
+  }
   const intervalMap: Record<string, { api: string; warmupDays: number }> = {
     "1m": { api: "ONE_MINUTE", warmupDays: 4 },
     "3m": { api: "THREE_MINUTE", warmupDays: 7 },
@@ -503,6 +522,7 @@ export async function fetchAngelHistoricalCandlesForDate(
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
+      await throttleAngelHist();
       const res = await fetch(`${ANGEL_BASE}/rest/secure/angelbroking/historical/v1/getCandleData`, {
         method: "POST",
         headers: buildAngelHeaders(auth.apiKey, auth.jwt),
@@ -556,7 +576,10 @@ export async function fetchAngelHistoricalCandlesForDate(
           error: `No Indian market session candles found for ${dateYmd} (may be a weekend, NSE holiday, or future/unsettled date).`,
         };
       }
-      return { ok: true, candles, sessionStartSec, sessionEndSec };
+      const result = { ok: true as const, candles, sessionStartSec, sessionEndSec };
+      if (ANGEL_HIST_CACHE.size > 120) ANGEL_HIST_CACHE.clear();
+      ANGEL_HIST_CACHE.set(cacheKey, { ...result, cachedAt: Date.now() });
+      return result;
     } catch (e) {
       if (attempt === 2) return { ok: false, error: `Historical fetch failed: ${String(e)}` };
       await new Promise((r) => setTimeout(r, 700));

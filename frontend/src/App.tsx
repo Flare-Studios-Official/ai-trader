@@ -25,6 +25,7 @@ import { OrdersView } from './components/OrdersView';
 import { AccountView } from './components/AccountView';
 import { AgentCentreView } from './components/AgentCentreView';
 import { StrategyLabView } from './components/StrategyLabView';
+import { SystemHealthView } from './components/SystemHealthView';
 import { AutoTradeModal } from './components/AutoTradeModal';
 import { InstrumentSearchModal } from './components/InstrumentSearchModal';
 import { DecisionChainModal } from './components/DecisionChainModal';
@@ -48,7 +49,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     try {
       const saved = localStorage.getItem('ai_trader_active_tab');
-      if (saved === 'home' || saved === 'charts' || saved === 'positions' || saved === 'orders' || saved === 'agents' || saved === 'lab' || saved === 'account') {
+      if (saved === 'home' || saved === 'charts' || saved === 'positions' || saved === 'orders' || saved === 'agents' || saved === 'lab' || saved === 'health' || saved === 'account') {
         return saved;
       }
     } catch {}
@@ -252,6 +253,7 @@ export function App() {
         angelConnected={overview.angelConnected}
         onOpenSearch={() => setShowSearchModal(true)}
         onOpenAutoTradeModal={() => setShowAutoTradeModal(true)}
+        onGoHealth={() => setActiveTab('health')}
         onSelectSymbolForChart={openSymbolChart}
         onGoAccount={() => setActiveTab('account')}
       />
@@ -311,6 +313,8 @@ export function App() {
         {activeTab === 'agents' && <AgentCentreView />}
 
         {activeTab === 'lab' && <StrategyLabView />}
+
+        {activeTab === 'health' && <SystemHealthView />}
 
         {activeTab === 'account' && (
           <AccountView
