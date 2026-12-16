@@ -144,3 +144,29 @@ export function getCryptoSession(nowMs = Date.now()): MarketSessionInfo {
     istTimeStr: formatIstTimeHm(ist),
   };
 }
+
+export function isIndianTradingDay(dateYmd: string): boolean {
+  const dow = new Date(`${dateYmd}T12:00:00Z`).getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  return !NSE_HOLIDAYS_2026[dateYmd];
+}
+
+/**
+ * Automatically discovers the most recent completed Indian trading session (YYYY-MM-DD).
+ * Skips weekends and NSE_HOLIDAYS_2026; if today is a trading day and time > 15:35 IST, today counts as completed.
+ */
+export function getPreviousCompletedIndianSessionYmd(nowMs = Date.now()): string {
+  const ist = getIstDate(nowMs);
+  const mins = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+  const todayYmd = formatIstDateYmd(ist);
+  if (isIndianTradingDay(todayYmd) && mins >= 15 * 60 + 35) {
+    return todayYmd;
+  }
+  let cursorMs = nowMs - 86400 * 1000;
+  for (let i = 0; i < 14; i++) {
+    const ymd = formatIstDateYmd(getIstDate(cursorMs));
+    if (isIndianTradingDay(ymd)) return ymd;
+    cursorMs -= 86400 * 1000;
+  }
+  return todayYmd;
+}
