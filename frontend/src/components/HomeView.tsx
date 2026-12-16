@@ -93,9 +93,9 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-3 gap-3 pt-3.5 text-xs">
+        <div className="grid grid-cols-3 gap-3 pt-4 text-xs">
           <div>
-            <div className="text-slate-500 text-[11px]">Available Balance</div>
+            <div className="text-slate-500 text-[11px]">Available Cash</div>
             <div className="font-bold text-slate-900 text-sm sm:text-base mt-0.5 tabular-nums">
               {formatInr(portfolio.available_balance)}
             </div>
@@ -119,6 +119,38 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
         </div>
+
+        {/* V11 Capital Allocator & Daily ₹5,000 Target Progress */}
+        {(() => {
+          const dailyTarget = Number(account.daily_profit_target || 5000);
+          const pct = Math.max(0, Math.min(100, Math.round((portfolio.today_pnl / Math.max(1, dailyTarget)) * 100)));
+          const openRiskInr = openPositions.reduce((s, p) => {
+            const diff = Math.abs(Number(p.entry_price) - Number(p.stop_loss || p.entry_price));
+            return s + diff * Number(p.quantity || 0);
+          }, 0);
+          return (
+            <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-slate-600">
+                  Daily Net Target ({formatInr(dailyTarget)}):{' '}
+                  <span className={portfolio.today_pnl >= 0 ? 'text-emerald-700 font-bold' : 'text-rose-600 font-bold'}>
+                    {formatInr(portfolio.today_pnl, true)} ({pct}%)
+                  </span>
+                </span>
+                <span className="text-slate-500 tabular-nums">
+                  Open Risk: <strong className="text-slate-800">{formatInr(openRiskInr)}</strong> • Charges Paid:{' '}
+                  <strong className="text-slate-800">{formatInr(portfolio.total_charges_paid)}</strong>
+                </span>
+              </div>
+              <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all ${portfolio.today_pnl >= 0 ? 'bg-[#0B9D58]' : 'bg-[#E53935]'}`}
+                  style={{ width: `${Math.max(4, pct)}%` }}
+                />
+              </div>
+            </div>
+          );
+        })()}
       </section>
 
       <section className="bg-white rounded-2xl border border-slate-200 shadow-card p-4 sm:p-5">
