@@ -403,20 +403,20 @@ export function computeAllocatedBudget(account: any): number {
   const maxCapPct = Number(account.max_capital_used_pct || 100);
   const remainingCapCeiling = Math.max(0, (initCap * (maxCapPct / 100)) - invested);
 
-  let desired = avail / 3;
+  let desired = avail;
   switch (account.capital_allocation_mode) {
+    case 'ONE_THIRD':
+      desired = totalEquity / 3;
+      break;
     case 'TWO_THIRDS':
       desired = (totalEquity * 2) / 3;
       break;
-    case 'FULL':
-      desired = avail;
-      break;
     case 'CUSTOM':
-      desired = Number(account.custom_allocation_amount || avail / 3);
+      desired = Number(account.custom_allocation_amount || avail);
       break;
-    case 'ONE_THIRD':
+    case 'FULL':
     default:
-      desired = totalEquity / 3;
+      desired = avail;
       break;
   }
   return Math.max(0, Math.min(avail, remainingCapCeiling, desired));
@@ -424,7 +424,7 @@ export function computeAllocatedBudget(account: any): number {
 
 import { getIndianMarketBrain, isStrategyAllowedForRegime } from "./indianMarketBrains.ts";
 
-export const STRATEGY_VERSION = "v9.2_indian_scalper";
+export const STRATEGY_VERSION = "v10.0_quantum_agents";
 
 export type StrategyFamily =
   | 'ORB_BREAKOUT'
@@ -756,6 +756,37 @@ export function computeSmartScalpSignal(
     if (lastHtf) htfBias = lastHtf.trendDir;
   }
 
+  // V10 5-minute intermediate structural confirmation (synthesized strictly from closed 1m history, zero lookahead)
+  let mtf5Bias: 1 | -1 | 0 = 0;
+  if (n >= 45) {
+    const bars5: CandleBar[] = [];
+    let cur5: CandleBar | null = null;
+    let bk5 = -1;
+    for (let j = 0; j < n; j++) {
+      const b = merged[j];
+      const bk = Math.floor(b.time / 300) * 300;
+      if (bk !== bk5) {
+        if (cur5) bars5.push(cur5);
+        bk5 = bk;
+        cur5 = { time: bk, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume };
+      } else if (cur5) {
+        if (b.high > cur5.high) cur5.high = b.high;
+        if (b.low < cur5.low) cur5.low = b.low;
+        cur5.close = b.close;
+        cur5.volume += b.volume;
+      }
+    }
+    if (cur5) bars5.push(cur5);
+    if (bars5.length >= 10) {
+      const c5 = bars5.map((x) => x.close);
+      const e5Fast = calcEma(c5, 5);
+      const e5Slow = calcEma(c5, 13);
+      const l5 = bars5.length - 1;
+      if (e5Fast[l5] > e5Slow[l5] && c5[l5] >= e5Fast[l5] * 0.9995) mtf5Bias = 1;
+      else if (e5Fast[l5] < e5Slow[l5] && c5[l5] <= e5Fast[l5] * 1.0005) mtf5Bias = -1;
+    }
+  }
+
   // 9-Class Market Regime Detection (V9: brain-calibrated chop/ADX gating)
   const chopLimit = brain ? brain.chopSidewaysThreshold : 57.5;
   const adxMin = brain ? brain.adxTrendThreshold : 18.5;
@@ -948,30 +979,30 @@ export function computeSmartScalpSignal(
   const isBullOrbBreak = orbReady && orbWidthAtr >= 0.35 && safeLive > orbHigh && orbBullDistAtr <= 2.5 && bar.close > bar.open && bodyRatio >= 0.40 && safeLive >= vwap && htfBias !== -1 && ema9 >= ema21;
   const isBearOrbBreak = orbReady && orbWidthAtr >= 0.35 && safeLive < orbLow && orbBearDistAtr <= 2.5 && bar.close < bar.open && bodyRatio >= 0.40 && safeLive <= vwap && htfBias !== 1 && ema9 <= ema21;
 
-  // VWAP Reclaim & Rejection
+  // VWAP Reclaim & Rejection (only when genuine volume exists or strong 5m+15m confluence)
   const touchedVwapBull = bar.low <= vwap * 1.0012 || prevBar.low <= vwap * 1.0012;
   const touchedVwapBear = bar.high >= vwap * 0.9988 || prevBar.high >= vwap * 0.9988;
-  const isBullVwapReclaim = isStrategyAllowedForRegime('VWAP_RECLAIM', marketRegime, brain) && safeLive > vwap && touchedVwapBull && bar.close > bar.open && bodyRatio >= 0.38 && ema9 >= ema21 && macdRising && htfBias !== -1 && rsi >= 44 && rsi <= 68;
-  const isBearVwapReclaim = isStrategyAllowedForRegime('VWAP_RECLAIM', marketRegime, brain) && safeLive < vwap && touchedVwapBear && bar.close < bar.open && bodyRatio >= 0.38 && ema9 <= ema21 && macdFalling && htfBias !== 1 && rsi >= 32 && rsi <= 56;
+  const isBullVwapReclaim = isStrategyAllowedForRegime('VWAP_RECLAIM', marketRegime, brain) && (hasRealVol || (mtf5Bias === 1 && htfBias === 1)) && safeLive > vwap && touchedVwapBull && bar.close > bar.open && bodyRatio >= 0.42 && ema9 >= ema21 && macdRising && htfBias !== -1 && rsi >= 46 && rsi <= 66;
+  const isBearVwapReclaim = isStrategyAllowedForRegime('VWAP_RECLAIM', marketRegime, brain) && (hasRealVol || (mtf5Bias === -1 && htfBias === -1)) && safeLive < vwap && touchedVwapBear && bar.close < bar.open && bodyRatio >= 0.42 && ema9 <= ema21 && macdFalling && htfBias !== 1 && rsi >= 34 && rsi <= 54;
 
   // Fair Value Gap (3-candle displacement)
   const bullFvg = n >= 3 && bar.low > prev2Bar.high && prevBar.close > prevBar.open && bodyRatio >= 0.48;
   const bearFvg = n >= 3 && bar.high < prev2Bar.low && prevBar.close < prevBar.open && bodyRatio >= 0.48;
 
-  // Trend Pullback to EMA9/21 (pullback into EMA zone without climax)
+  // Trend Pullback to EMA9/21 (requires 5m alignment when available to avoid 1m chop)
   const distEma9Atr = Math.abs(safeLive - ema9) / atr;
   const touchedEmaBull = bar.low <= ema9 * 1.0015 || prevBar.low <= ema9 * 1.0015 || bar.low <= ema21 * 1.0015;
   const touchedEmaBear = bar.high >= ema9 * 0.9985 || prevBar.high >= ema9 * 0.9985 || bar.high >= ema21 * 0.9985;
-  const isBullPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && ema9 > ema21 && safeLive >= vwap && touchedEmaBull && distEma9Atr <= 1.2 && bar.close > bar.open && bodyRatio >= 0.34 && (macdRising || rsi > prevRsi || macdHist > 0) && rsi >= 42 && rsi <= 65;
-  const isBearPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && ema9 < ema21 && safeLive <= vwap && touchedEmaBear && distEma9Atr <= 1.2 && bar.close < bar.open && bodyRatio >= 0.34 && (macdFalling || rsi < prevRsi || macdHist < 0) && rsi >= 35 && rsi <= 58;
+  const isBullPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && mtf5Bias !== -1 && htfBias !== -1 && ema9 > ema21 && safeLive >= vwap && touchedEmaBull && distEma9Atr <= 1.1 && bar.close > bar.open && bodyRatio >= 0.40 && (macdRising || rsi > prevRsi) && rsi >= 44 && rsi <= 64;
+  const isBearPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && mtf5Bias !== 1 && htfBias !== 1 && ema9 < ema21 && safeLive <= vwap && touchedEmaBear && distEma9Atr <= 1.1 && bar.close < bar.open && bodyRatio >= 0.40 && (macdFalling || rsi < prevRsi) && rsi >= 36 && rsi <= 56;
 
   // Trend Continuation (smooth aligned EMA9/21 + VWAP + RSI momentum without requiring exact EMA touch)
   const isBullCont = isStrategyAllowedForRegime('TREND_CONTINUATION', marketRegime, brain) && ema9 > ema21 && safeLive > vwap && bar.close > bar.open && bodyRatio >= 0.38 && rsi >= 48 && rsi <= 68 && (macdHist > 0 || macdRising) && distEma9Atr <= 1.5;
   const isBearCont = isStrategyAllowedForRegime('TREND_CONTINUATION', marketRegime, brain) && ema9 < ema21 && safeLive < vwap && bar.close < bar.open && bodyRatio >= 0.38 && rsi >= 32 && rsi <= 52 && (macdHist < 0 || macdFalling) && distEma9Atr <= 1.5;
 
-  // Range Breakout (confirmed 15-bar box break with strong body, works in SIDEWAYS/LOW_VOL too)
-  const isBullRangeBreak = isStrategyAllowedForRegime('RANGE_BREAKOUT', marketRegime, brain) && bullBreakout && bodyRatio >= 0.48 && rangeExpansion >= 1.05 && safeLive >= vwap && rsi >= 50 && rsi <= 70;
-  const isBearRangeBreak = isStrategyAllowedForRegime('RANGE_BREAKOUT', marketRegime, brain) && bearBreakout && bodyRatio >= 0.48 && rangeExpansion >= 1.05 && safeLive <= vwap && rsi >= 30 && rsi <= 50;
+  // Range Breakout (requires 5m alignment + strong body >=0.50 to filter 1m fakeouts)
+  const isBullRangeBreak = isStrategyAllowedForRegime('RANGE_BREAKOUT', marketRegime, brain) && mtf5Bias !== -1 && bullBreakout && bodyRatio >= 0.50 && rangeExpansion >= 1.10 && safeLive >= vwap && rsi >= 50 && rsi <= 68;
+  const isBearRangeBreak = isStrategyAllowedForRegime('RANGE_BREAKOUT', marketRegime, brain) && mtf5Bias !== 1 && bearBreakout && bodyRatio >= 0.50 && rangeExpansion >= 1.10 && safeLive <= vwap && rsi >= 32 && rsi <= 50;
 
   // Momentum / Volatility Expansion
   const isBullMomExp = isStrategyAllowedForRegime('MOMENTUM_EXPANSION', marketRegime, brain) && (bullFvg || (rangeExpansion >= 1.15 && bodyRatio >= 0.50)) && bullBreakout && safeLive >= vwap && htfBias !== -1 && rsi <= 70;
@@ -1406,7 +1437,7 @@ export function evaluateSmartScalpTrade(
     decision: 'APPROVED',
     score: sig.confidence,
     reason: `${sig.decisionReason} | Contract ${candidate.symbol} @ ₹${candidate.ltp}, SL ₹${stopLoss}, TP ₹${takeProfit}, R:R ${rr}:1.`,
-    warnings: sig.warnings,
+    warnings,
     breakdown: sig.breakdown,
     suggestedLots: lots,
     suggestedQuantity: qty,
