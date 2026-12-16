@@ -87,6 +87,41 @@ export async function fetchOverview(watchSymbol?: string): Promise<OverviewRespo
   return requestJson<OverviewResponse>(`/overview${q}`);
 }
 
+export async function fetchAgentsStatus(): Promise<{
+  ok: boolean;
+  strategy_version: string;
+  total_agents: number;
+  paper_only: boolean;
+  realtime_real_enabled: boolean;
+  agents: import('../types').AgentTelemetryEntry[];
+}> {
+  return requestJson('/agents/status');
+}
+
+export async function fetchAgentDecisionTraces(): Promise<{
+  ok: boolean;
+  strategy_version: string;
+  traces: import('../types').DecisionExplainabilityRecord[];
+}> {
+  return requestJson('/agents/decision-trace');
+}
+
+export async function runPreviousSessionReplay(params: {
+  symbol: string;
+  date?: string;
+  timeframe: string;
+  risk_profile: string;
+  target_mode: string;
+  initial_capital?: number;
+  spread_mult?: number;
+  slippage_mult?: number;
+}): Promise<any> {
+  return requestJson('/replay/previous-session', {
+    method: 'POST',
+    body: JSON.stringify(params),
+  });
+}
+
 export async function fetchQuotes(symbols: string[]): Promise<any> {
   const q = symbols.length ? `?symbols=${encodeURIComponent(symbols.join(','))}` : '';
   return requestJson(`/quotes${q}`);

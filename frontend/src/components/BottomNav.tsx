@@ -1,6 +1,6 @@
 import React from 'react';
 import { MainTab } from '../types';
-import { Home, CandlestickChart, Briefcase, ClipboardList, User } from 'lucide-react';
+import { Home, CandlestickChart, Briefcase, ClipboardList, Bot, FlaskConical, User } from 'lucide-react';
 
 interface BottomNavProps {
   activeTab: MainTab;
@@ -23,6 +23,8 @@ export const BottomNav: React.FC<BottomNavProps> = ({
       badge: openPositionsCount > 0 ? openPositionsCount : undefined,
     },
     { id: 'orders', label: 'Orders', icon: <ClipboardList className="w-5 h-5" /> },
+    { id: 'agents', label: 'Agents', icon: <Bot className="w-5 h-5" /> },
+    { id: 'lab', label: 'Lab', icon: <FlaskConical className="w-5 h-5" /> },
     { id: 'account', label: 'Account', icon: <User className="w-5 h-5" /> },
   ];
 

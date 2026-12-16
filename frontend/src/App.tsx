@@ -23,6 +23,8 @@ import { ChartsView } from './components/ChartsView';
 import { PositionsView } from './components/PositionsView';
 import { OrdersView } from './components/OrdersView';
 import { AccountView } from './components/AccountView';
+import { AgentCentreView } from './components/AgentCentreView';
+import { StrategyLabView } from './components/StrategyLabView';
 import { AutoTradeModal } from './components/AutoTradeModal';
 import { InstrumentSearchModal } from './components/InstrumentSearchModal';
 import { DecisionChainModal } from './components/DecisionChainModal';
@@ -31,6 +33,7 @@ const INITIAL_CHART_TABS: ChartTabSpec[] = [
   { id: 'NIFTY', symbol: 'NIFTY', label: 'NIFTY', exchange: 'NSE', token: '99926000' },
   { id: 'BANKNIFTY', symbol: 'BANKNIFTY', label: 'BANKNIFTY', exchange: 'NSE', token: '99926009' },
   { id: 'SENSEX', symbol: 'SENSEX', label: 'SENSEX', exchange: 'BSE', token: '99919000' },
+  { id: 'BANKEX', symbol: 'BANKEX', label: 'BANKEX', exchange: 'BSE', token: '99919012' },
   { id: 'BITCOIN', symbol: 'BITCOIN', label: 'BITCOIN', exchange: 'CRYPTO', token: 'BTCUSDT', subLabel: '24/7' },
 ];
 
@@ -45,7 +48,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<MainTab>(() => {
     try {
       const saved = localStorage.getItem('ai_trader_active_tab');
-      if (saved === 'home' || saved === 'charts' || saved === 'positions' || saved === 'orders' || saved === 'account') {
+      if (saved === 'home' || saved === 'charts' || saved === 'positions' || saved === 'orders' || saved === 'agents' || saved === 'lab' || saved === 'account') {
         return saved;
       }
     } catch {}
@@ -304,6 +307,10 @@ export function App() {
             onInspectSignal={setInspectedSignal}
           />
         )}
+
+        {activeTab === 'agents' && <AgentCentreView />}
+
+        {activeTab === 'lab' && <StrategyLabView />}
 
         {activeTab === 'account' && (
           <AccountView
