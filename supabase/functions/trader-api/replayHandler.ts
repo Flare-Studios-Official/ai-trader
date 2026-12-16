@@ -28,6 +28,9 @@ import {
 import type { OptionContract, SeriesQuality } from "../_shared/historicalOptions.ts";
 import { selectRegimePolicy, evaluateEntryPolicy, getRiskProfilePct } from "../_shared/aiEntryPolicy.ts";
 import { getIndianMarketBrain, resolveTargetNetInr, type IndianMarketBrain } from "../_shared/indianMarketBrains.ts";
+import { orchestrateTradeDecision } from "../_shared/agents/orchestrator.ts";
+import { aggregateCandles } from "../_shared/agents/registry.ts";
+import type { MarketSnapshot } from "../_shared/agents/types.ts";
 
 export const ENGINE_VERSION = `replay_engine_v1 (${STRATEGY_VERSION})`;
 const IST_MS = 19800 * 1000;
@@ -119,6 +122,36 @@ function decideFromHistory(
     { sig, minuteOfDay: minuteOfDayOf(bar.time), nowSec: bar.time, recent, applySessionWindow },
     selectRegimePolicy(sig.marketRegime, marketSymbol)
   );
+  const isCryptoSym = isCryptoInstrument(marketSymbol || "");
+  const snap: MarketSnapshot = {
+    eventId: `${marketSymbol || "IDX"}-${bar.time}`,
+    idempotencyKey: `replay:${marketSymbol || "IDX"}:${tfSec}:${bar.time}`,
+    timestampSec: bar.time,
+    symbol: marketSymbol || "NIFTY",
+    timeframe: `${Math.round(tfSec / 60)}m`,
+    candles1m: history as CandleBar[],
+    candles5m: aggregateCandles(history as CandleBar[], 5),
+    candles15m: slice15,
+    livePrice: bar.close,
+    quoteFreshnessSec: 0,
+    isCrypto: isCryptoSym,
+    isReplay: true,
+    accountState: {
+      initialCapitalInr: 30000,
+      availableCashInr: 30000,
+      investedInr: 0,
+      riskPerTradePct: 1.5,
+      dailyRealizedPnlInr: 0,
+      maxDailyLossInr: 1500,
+      openPositionsCount: 0,
+      openSymbols: [],
+    },
+  };
+  const orch = orchestrateTradeDecision(snap, sig, { recordTrace: false });
+  if (pol.direction !== "WAIT" && !orch.approved && orch.vetoReason) {
+    pol.blockers.push(orch.vetoReason);
+    pol.direction = "WAIT";
+  }
   if (diag) {
     diag.barsEvaluated++;
     if (sig.signal !== "HOLD") diag.candidateSignals++;
@@ -556,6 +589,7 @@ async function runIndexOptionReplay(a: {
   const lotProbe = probeCE.ok ? probeCE.unitsPerLot : probePE.ok ? probePE.unitsPerLot : 1;
 
   const brain = getIndianMarketBrain(symbol);
+  const optChargeSeg = symbol === "SENSEX" || symbol === "BANKEX" ? "BFO_OPTIONS" : "NFO_OPTIONS";
   const cfg: ReplayConfig = {
     instrumentMode: "OPTION_LONG",
     initialCapital: risk.initialCapital,
@@ -581,7 +615,7 @@ async function runIndexOptionReplay(a: {
     requireContractVolume: true,
     spreadPct: (brain ? brain.replaySpreadPct : 0.01) * risk.spreadMult,
     slippagePct: (brain ? brain.replaySlippagePct : 0.0025) * risk.slippageMult,
-    chargeFn: (side, turnover) => calcCharges("NFO_OPTIONS", side, turnover).total,
+    chargeFn: (side, turnover) => calcCharges(optChargeSeg, side, turnover, dateYmd).total,
     dayKey: dayKeyOf,
     minuteOfDay: minuteOfDayOf,
   };
@@ -665,7 +699,7 @@ async function runIndexOptionReplay(a: {
       slippage_pct: cfg.slippagePct,
       spread_source: "MODELLED. No historical bid/ask is available from the configured source. Fills are NOT at real quotes.",
       charge_schedule: "ASSUMED. See replayCharges.ts (NFO options). Verify against current broker and exchange schedules.",
-      charge_segment: "NFO_OPTIONS",
+      charge_segment: optChargeSeg,
       lot_size_source: "instrument_master (current scrip master). Historical lot-size changes are not modelled.",
       contract_selection: "ATM strike at closed decision bar; CE for LONG view, PE for SHORT view; expiry = earliest expiry on or after trade date (as-of-date, from instrument_master)",
       stop_method: `mean true range of the OPTION series (14 bars, minimum 4) x ${cfg.stopAtrMult}, minimum ${cfg.minStopTicks} ticks`,
