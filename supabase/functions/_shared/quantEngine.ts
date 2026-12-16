@@ -933,6 +933,7 @@ export function computeSmartScalpSignal(
   const buyBlocked =
     rsi > (bullBreakout && bullStretch <= 1.4 && adx >= 24 ? 73 : 69) ||
     bullStretch >= 2.5 ||
+    (marketRegime === 'STRONG_BULL' && (bullStretch > 1.25 || roomCeilAtr < 0.35)) ||
     counterTrendBull ||
     falseBullBreakout ||
     candlePat.pressure === 'BUYING_EXHAUSTION' ||
@@ -945,6 +946,7 @@ export function computeSmartScalpSignal(
   const sellBlocked =
     rsi < (bearBreakout && bearStretch <= 1.4 && adx >= 24 ? 27 : 31) ||
     bearStretch >= 2.5 ||
+    (marketRegime === 'STRONG_BEAR' && (bearStretch > 1.25 || roomFloorAtr < 0.35)) ||
     counterTrendBear ||
     falseBearBreakout ||
     candlePat.pressure === 'SELLING_EXHAUSTION' ||
@@ -989,12 +991,14 @@ export function computeSmartScalpSignal(
   const bullFvg = n >= 3 && bar.low > prev2Bar.high && prevBar.close > prevBar.open && bodyRatio >= 0.48;
   const bearFvg = n >= 3 && bar.high < prev2Bar.low && prevBar.close < prevBar.open && bodyRatio >= 0.48;
 
-  // Trend Pullback to EMA9/21 (requires 5m alignment when available to avoid 1m chop)
+  // Trend Pullback to EMA9/21 (requires 5m alignment + genuine rejection/reversal candle to avoid 1m chop)
   const distEma9Atr = Math.abs(safeLive - ema9) / atr;
   const touchedEmaBull = bar.low <= ema9 * 1.0015 || prevBar.low <= ema9 * 1.0015 || bar.low <= ema21 * 1.0015;
   const touchedEmaBear = bar.high >= ema9 * 0.9985 || prevBar.high >= ema9 * 0.9985 || bar.high >= ema21 * 0.9985;
-  const isBullPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && mtf5Bias !== -1 && htfBias !== -1 && ema9 > ema21 && safeLive >= vwap && touchedEmaBull && distEma9Atr <= 1.1 && bar.close > bar.open && bodyRatio >= 0.40 && (macdRising || rsi > prevRsi) && rsi >= 44 && rsi <= 64;
-  const isBearPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && mtf5Bias !== 1 && htfBias !== 1 && ema9 < ema21 && safeLive <= vwap && touchedEmaBear && distEma9Atr <= 1.1 && bar.close < bar.open && bodyRatio >= 0.40 && (macdFalling || rsi < prevRsi) && rsi >= 36 && rsi <= 56;
+  const bullPullbackConfirm = bar.close > prevBar.high || bullEngulf || (lWickRatio >= 0.22 && bodyRatio >= 0.42);
+  const bearPullbackConfirm = bar.close < prevBar.low || bearEngulf || (uWickRatio >= 0.22 && bodyRatio >= 0.42);
+  const isBullPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && mtf5Bias !== -1 && htfBias !== -1 && ema9 > ema21 && safeLive >= vwap && touchedEmaBull && bullPullbackConfirm && distEma9Atr <= 1.0 && bar.close > bar.open && bodyRatio >= 0.42 && (macdRising || rsi > prevRsi) && rsi >= 44 && rsi <= 64;
+  const isBearPullback = isStrategyAllowedForRegime('TREND_PULLBACK', marketRegime, brain) && mtf5Bias !== 1 && htfBias !== 1 && ema9 < ema21 && safeLive <= vwap && touchedEmaBear && bearPullbackConfirm && distEma9Atr <= 1.0 && bar.close < bar.open && bodyRatio >= 0.42 && (macdFalling || rsi < prevRsi) && rsi >= 36 && rsi <= 56;
 
   // Trend Continuation (smooth aligned EMA9/21 + VWAP + RSI momentum without requiring exact EMA touch)
   const isBullCont = isStrategyAllowedForRegime('TREND_CONTINUATION', marketRegime, brain) && ema9 > ema21 && safeLive > vwap && bar.close > bar.open && bodyRatio >= 0.38 && rsi >= 48 && rsi <= 68 && (macdHist > 0 || macdRising) && distEma9Atr <= 1.5;
