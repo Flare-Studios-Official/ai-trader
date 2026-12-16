@@ -1,6 +1,43 @@
-export type MainTab = 'home' | 'charts' | 'positions' | 'orders' | 'account';
+export type MainTab = 'home' | 'charts' | 'positions' | 'orders' | 'agents' | 'lab' | 'account';
 export type PositionsSubTab = 'positions' | 'chain';
 export type OrdersSubTab = 'trades' | 'ledger' | 'ai_signals';
+
+export interface AgentTelemetryEntry {
+  id: string;
+  name: string;
+  group: 'DATA_INFRA' | 'MARKET_INTEL' | 'STRATEGY' | 'OPTIONS_DIRECTION' | 'RISK_EXECUTION' | 'QA_RESEARCH';
+  mode: 'DETERMINISTIC' | 'SUPERVISORY';
+  owner: string;
+  responsibility: string;
+  status: 'ACTIVE' | 'DEGRADED' | 'IDLE';
+  invocations: number;
+  completed: number;
+  failed: number;
+  vetoes: number;
+  avgMs: number;
+  lastRunAt: string | null;
+  lastSummary: string;
+  dataQuality: 'VALID' | 'DEGRADED' | 'UNAVAILABLE';
+}
+
+export interface DecisionExplainabilityRecord {
+  eventId: string;
+  idempotencyKey: string;
+  timestampSec: number;
+  symbol: string;
+  finalAction: 'BUY_CE' | 'BUY_PE' | 'BUY_SPOT' | 'SELL_SPOT' | 'NO_TRADE';
+  strategy: string;
+  regime: string;
+  qualityTier: string;
+  calibratedConfidencePct: number;
+  bullishEvidence: string[];
+  bearishEvidence: string[];
+  opposingEvidence: string[];
+  adversarialNotes: string[];
+  costCheckPassed: boolean;
+  riskVetoReason: string | null;
+  finalReason: string;
+}
 
 export interface MarketSessionInfo {
   isOpen: boolean;
@@ -296,7 +333,6 @@ export interface ChartTabSpec {
 }
 
 export interface ReplayTradeItem {
-  // New replayEngine.ts fields
   contractKey?: string;
   label?: string;
   view?: 'LONG' | 'SHORT';
@@ -310,7 +346,6 @@ export interface ReplayTradeItem {
   regime?: string;
   entryReasons?: string[];
   barsHeld?: number;
-  // Legacy fields (backward compatibility with SYNTHETIC_LEGACY rows)
   symbol?: string;
   underlying?: string;
   optionType?: string;
@@ -334,13 +369,11 @@ export interface ReplayTradeItem {
 }
 
 export interface ReplaySignalItem {
-  // New replayHandler.ts fields
   time?: string;
   decision: 'BUY' | 'SELL' | 'WAIT' | 'APPROVED' | 'REJECTED' | 'WAITING';
   regime?: string;
   reasons?: string[];
   blockers?: string[];
-  // Legacy fields
   barTime?: number;
   signal?: 'BUY' | 'SELL' | 'HOLD';
   trend?: 'BULLISH' | 'BEARISH' | 'SIDEWAYS';
@@ -393,11 +426,10 @@ export interface HistoricalCandlesResponse {
   symbol: string;
   displayName?: string;
   exchange?: string;
-  token?: string;
-  date: string;
-  timeframe: string;
-  sessionStartSec: number;
-  sessionEndSec: number;
+  date?: string;
+  timeframe?: string;
+  sessionStartSec?: number;
+  sessionEndSec?: number;
   candles: CandlePoint[];
   sessionCandlesCount?: number;
   source?: string;
