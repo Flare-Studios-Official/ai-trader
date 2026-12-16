@@ -245,3 +245,7 @@ export async function runHistoricalReplay(params: {
 export async function fetchReplaySessions(): Promise<{ sessions: import('../types').ReplaySession[] }> {
   return requestJson('/replay/sessions');
 }
+
+export async function fetchSystemHealth(): Promise<import('../types').SystemHealthResponse> {
+  return requestJson('/system/health');
+}

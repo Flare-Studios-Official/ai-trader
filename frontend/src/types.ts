@@ -1,4 +1,4 @@
-export type MainTab = 'home' | 'charts' | 'positions' | 'orders' | 'agents' | 'lab' | 'account';
+export type MainTab = 'home' | 'charts' | 'positions' | 'orders' | 'agents' | 'lab' | 'health' | 'account';
 export type PositionsSubTab = 'positions' | 'chain';
 export type OrdersSubTab = 'trades' | 'ledger' | 'ai_signals';
 
@@ -433,4 +433,30 @@ export interface HistoricalCandlesResponse {
   candles: CandlePoint[];
   sessionCandlesCount?: number;
   source?: string;
+}
+
+export interface SystemHealthResponse {
+  ok: boolean;
+  service: string;
+  strategy_version: string;
+  paper_only: boolean;
+  realtime_real_enabled: boolean;
+  angelConfigured: boolean;
+  angelTelemetry: {
+    histRequests: number;
+    histCacheHits: number;
+    rateLimitErrors: number;
+    lastError: string | null;
+    lastSuccessAt: string | null;
+    cacheEntries: number;
+  };
+  indianSession: MarketSessionInfo;
+  cryptoSession: MarketSessionInfo;
+  agentsSummary: {
+    total: number;
+    active: number;
+    degraded: number;
+    waiting: number;
+  };
+  timestamp: string;
 }

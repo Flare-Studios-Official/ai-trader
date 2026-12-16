@@ -8,6 +8,7 @@ import {
   TrendingDown,
   AlertCircle,
   Clock,
+  Activity,
 } from 'lucide-react';
 import { MarketQuote, MarketSessionInfo, PaperAccount } from '../types';
 import { formatNumber } from '../utils/format';
@@ -21,6 +22,7 @@ interface TopHeaderProps {
   onOpenSearch: () => void;
   onOpenAutoTradeModal: () => void;
   onSelectSymbolForChart: (symbol: string, exchange: string, token: string, label?: string) => void;
+  onGoHealth?: () => void;
   onGoAccount: () => void;
 }
 
@@ -35,6 +37,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onOpenSearch,
   onOpenAutoTradeModal,
   onSelectSymbolForChart,
+  onGoHealth,
   onGoAccount,
 }) => {
   const quoteMap = new Map<string, MarketQuote>();
@@ -95,6 +98,16 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <span className="hidden sm:inline">Auto Trade:</span>
           <span>{account.auto_trade_active ? `ON (${selectedLabel})` : 'OFF'}</span>
         </button>
+
+        {onGoHealth && (
+          <button
+            onClick={onGoHealth}
+            title="System Health & API Reliability"
+            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-blue-50 border border-slate-200 flex items-center justify-center text-[#3F5BD9] shrink-0 transition-colors"
+          >
+            <Activity className="w-4 h-4" />
+          </button>
+        )}
 
         <button
           onClick={onGoAccount}
