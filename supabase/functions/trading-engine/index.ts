@@ -28,6 +28,9 @@ import {
 import { closePaperPosition, openPaperPosition, selectRealOptionCandidate } from "../_shared/paperBroker.ts";
 import { selectRegimePolicy, evaluateEntryPolicy } from "../_shared/aiEntryPolicy.ts";
 import { getIndianMarketBrain } from "../_shared/indianMarketBrains.ts";
+import { orchestrateTradeDecision } from "../_shared/agents/orchestrator.ts";
+import { aggregateCandles } from "../_shared/agents/registry.ts";
+import type { MarketSnapshot } from "../_shared/agents/types.ts";
 
 async function refreshAllLiveQuotes(
   supabase: SupabaseClient,
@@ -158,35 +161,35 @@ async function refreshAllLiveQuotes(
   if (!qRes.ok) {
     angelError = qRes.error;
   } else {
-    for (const item of qRes.fetched) {
-      const key = `${item.exchange}:${item.symbolToken}`;
-      const meta = tokenMeta.get(key);
-      quoteByExchToken.set(key, item);
-      if (meta) {
-        quoteBySymbol.set(meta.symbol, item);
-        const hasValidPrice = Number(item.ltp) > 0;
-        cacheRows.push({
-          symbol: meta.symbol,
-          display_name: meta.displayName,
-          exchange: item.exchange,
-          token: String(item.symbolToken),
-          asset_type: meta.assetType,
-          ltp: item.ltp,
-          open_price: item.open,
-          high_price: item.high,
-          low_price: item.low,
-          close_price: item.close,
-          net_change: item.netChange,
-          percent_change: item.percentChange,
-          volume: item.tradeVolume || 0,
-          oi: item.opnInterest || 0,
-          feed_time: item.exchFeedTime || nowIso,
-          data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
-          source: "Angel One SmartAPI",
-          updated_at: nowIso,
-        });
+      for (const item of qRes.fetched) {
+        const key = `${item.exchange}:${item.symbolToken}`;
+        const meta = tokenMeta.get(key);
+        quoteByExchToken.set(key, item);
+        if (meta) {
+          quoteBySymbol.set(meta.symbol, item);
+          const hasValidPrice = Number(item.ltp) > 0;
+          cacheRows.push({
+            symbol: meta.symbol,
+            display_name: meta.displayName,
+            exchange: item.exchange,
+            token: String(item.symbolToken),
+            asset_type: meta.assetType,
+            ltp: item.ltp,
+            open_price: item.open,
+            high_price: item.high,
+            low_price: item.low,
+            close_price: item.close,
+            net_change: item.netChange,
+            percent_change: item.percentChange,
+            volume: item.tradeVolume || 0,
+            oi: item.opnInterest || 0,
+            feed_time: item.exchFeedTime || nowIso,
+            data_status: hasValidPrice ? (indianSession.isOpen ? "LIVE" : "MARKET_CLOSED") : "UNAVAILABLE",
+            source: "Angel One SmartAPI",
+            updated_at: nowIso,
+          });
+        }
       }
-    }
   }
 
   if (angelError) {
@@ -502,6 +505,7 @@ Deno.serve(async (req: Request) => {
 
       const openCount = (currentOpen || []).length;
       const hasOpenForSelected = (currentOpen || []).some((p: any) => p.underlying === selected);
+      const maxDailyLoss = Math.abs(Number(account.max_daily_loss_amount || 0));
 
       if (!sessionCanEnter) {
         workerStatus = isCryptoSelected ? "WAITING_SESSION" : "NO_NEW_ENTRIES_NEAR_CLOSE";
@@ -538,12 +542,10 @@ Deno.serve(async (req: Request) => {
 
           if (isCryptoSelected) {
             [res1m, res5m] = await Promise.all([
-              fetchBitcoinCandles("1m", 120),
-              fetchBitcoinCandles("5m", 120),
+              fetchBitcoinCandles("1m", 80),
+              fetchBitcoinCandles("5m", 60),
             ]);
-            liveSpotPx = quotesRes.btcPrice || 0;
-          } else if (!(await isAngelConfigured(supabase))) {
-            res1m = { ok: false, error: "Angel One SmartAPI credentials not configured" };
+            liveSpotPx = Number(quotesRes.btcPrice || 0);
           } else if (CORE_INDICES[selected]) {
             const spec = CORE_INDICES[selected];
             instExch = spec.exchange;
@@ -612,8 +614,33 @@ Deno.serve(async (req: Request) => {
               },
               selectRegimePolicy(latestSig.marketRegime, selected)
             );
+            const snap: MarketSnapshot = {
+              eventId: `live-${selected}-${Date.now()}`,
+              idempotencyKey: `live:${selected}:${candles1m[candles1m.length - 1]?.time ?? 0}`,
+              timestampSec: Math.floor(Date.now() / 1000),
+              symbol: selected,
+              timeframe: "1m",
+              candles1m,
+              candles5m: candles5m.length >= 10 ? candles5m : aggregateCandles(candles1m, 5),
+              candles15m: [],
+              livePrice: liveSpotPx,
+              quoteFreshnessSec: Math.max(0, lastBarAgeSec),
+              isCrypto: isCryptoSelected,
+              isReplay: false,
+              accountState: {
+                initialCapitalInr: Number(account.initial_capital || 30000),
+                availableCashInr: Number(account.available_balance || 0),
+                investedInr: Number(account.invested_amount || 0),
+                riskPerTradePct: Number(account.risk_per_trade_pct || 1.5),
+                dailyRealizedPnlInr: Number(account.realized_pnl || 0),
+                maxDailyLossInr: Number(account.max_daily_loss_amount || 1500),
+                openPositionsCount: openPositions?.length || 0,
+                openSymbols: (openPositions || []).map((p: any) => String(p.underlying || p.symbol || "")),
+              },
+            };
+            const orch = orchestrateTradeDecision(snap, latestSig, { recordTrace: true });
             const effectiveSignal: "BUY" | "SELL" | "HOLD" =
-              entryPolicy.direction === "WAIT" ? "HOLD" : entryPolicy.direction;
+              entryPolicy.direction === "WAIT" || !orch.approved ? "HOLD" : entryPolicy.direction;
             const effectiveReason =
               entryPolicy.direction === "WAIT" && latestSig.signal !== "HOLD"
                 ? `WAIT (Entry Policy): ${entryPolicy.blockers.join("; ")}`
