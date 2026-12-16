@@ -3,8 +3,9 @@ import { CORE_INDICES, fetchAngelQuotes, fetchUpcomingExpiries, AngelQuoteItem }
 import { AICandidateContract, AIBrainEvaluation, V12State, computeAllocatedBudget, STRATEGY_VERSION } from "./quantEngine.ts";
 import { calcCharges } from "./replayCharges.ts";
 
-export function calcIndianFnOCharges(turnover: number, isBuy: boolean, isEquity = false): number {
-  return calcCharges(isEquity ? "NSE_EQUITY_INTRADAY" : "NFO_OPTIONS", isBuy ? "BUY" : "SELL", turnover).total;
+export function calcIndianFnOCharges(turnover: number, isBuy: boolean, isEquity = false, exchange = "NFO"): number {
+  const seg = isEquity ? "NSE_EQUITY_INTRADAY" : exchange === "BFO" ? "BFO_OPTIONS" : "NFO_OPTIONS";
+  return calcCharges(seg, isBuy ? "BUY" : "SELL", turnover).total;
 }
 
 export function calcCryptoFee(turnoverInr: number, isBuy = true): number {
@@ -127,7 +128,6 @@ export async function openPaperPosition(
     candidate.optionType === "CE" || candidate.optionType === "PE"
       ? true
       : v12Sig.signal === "BUY";
-  // Exact real-time market fill price so buy/sell prices always match the live chart
   const fillPrice = Math.round(candidate.ltp * 100) / 100;
 
   const side = isCrypto
@@ -148,7 +148,7 @@ export async function openPaperPosition(
   const isEquity = candidate.optionType === "EQ";
   const entryCharges = isCrypto
     ? calcCryptoFee(notionalInr, true)
-    : calcIndianFnOCharges(investedInr, true, isEquity);
+    : calcIndianFnOCharges(investedInr, true, isEquity, candidate.exchange);
 
   const avail = Number(account.available_balance || 0);
   if (avail < investedInr + entryCharges) {
@@ -247,7 +247,6 @@ export async function closePaperPosition(
 ): Promise<{ realizedPnlInr: number }> {
   const isCrypto = pos.asset_type === "CRYPTO_SPOT" || pos.symbol.includes("BTC");
   const isLongContract = pos.side === "BUY" || pos.side === "BUY_CE" || pos.side === "BUY_PE";
-  // Exact real-time market exit price matching live tick
   const filledExit = Math.round(marketExitPrice * 100) / 100;
 
   const qty = Number(pos.quantity);
@@ -258,7 +257,7 @@ export async function closePaperPosition(
   const grossPnlInr = (isLongContract ? filledExit - entryPx : entryPx - filledExit) * qty * mult;
   const exitTurnoverInr = filledExit * qty * mult;
   const isEquityPos = pos.asset_type === "EQUITY_SPOT" || (!pos.option_type && !isCrypto);
-  const exitCharges = isCrypto ? calcCryptoFee(exitTurnoverInr, false) : calcIndianFnOCharges(exitTurnoverInr, false, isEquityPos);
+  const exitCharges = isCrypto ? calcCryptoFee(exitTurnoverInr, false) : calcIndianFnOCharges(exitTurnoverInr, false, isEquityPos, String(pos.exchange || "NFO"));
   const entryCharges = Number(pos.entry_charges || 0);
   const netRealizedInr = Math.round((grossPnlInr - entryCharges - exitCharges) * 100) / 100;
 
@@ -308,7 +307,6 @@ export async function closePaperPosition(
     currency: pos.currency || "INR",
   });
 
-  // Post-loss cooldown discipline (Freqtrade StoplossGuard pattern): 45s pause after a loss to avoid revenge/chop re-entry; fast 10s after win
   const isStopLoss = netRealizedInr <= 0 || exitReason.toLowerCase().includes("stop-loss");
   const cooldownMs = isStopLoss ? 45_000 : 10_000;
   await supabase.from("system_kv").upsert({

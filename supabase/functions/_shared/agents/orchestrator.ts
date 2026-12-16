@@ -1,5 +1,5 @@
-// V10 Chief Intelligence Orchestrator (AGENT_54).
-// Coordinates Groups A–E on an immutable MarketSnapshot with idempotency, veto enforcement, and explainability.
+// V11 Chief Intelligence Orchestrator (AGENT_54).
+// Coordinates all 54 specialist agents on an immutable MarketSnapshot with idempotency, veto enforcement, and explainability.
 import type { SmartScalpSignal } from "../quantEngine.ts";
 import { AGENT_REGISTRY, recordAgentTelemetry } from "./registry.ts";
 import type {
@@ -24,7 +24,7 @@ export function clearOrchestratorCaches(): void {
 export function orchestrateTradeDecision(
   snapshot: MarketSnapshot,
   signal: SmartScalpSignal,
-  opts: { recordTrace?: boolean } = {}
+  opts: { recordTrace?: boolean; expectedGrossRewardInr?: number; expectedNetRewardInr?: number; maxExpectedLossInr?: number } = {}
 ): {
   approved: boolean;
   vetoReason: string | null;
@@ -40,7 +40,7 @@ export function orchestrateTradeDecision(
   }
 
   const ctx: AgentContext = { signal, results: new Map<string, AgentResult>() };
-  const activeAgents = AGENT_REGISTRY.filter((a) => a.group !== "QA_RESEARCH" || a.id === "AGENT_45" || a.id === "AGENT_54");
+  const activeAgents = AGENT_REGISTRY;
 
   let firstVeto: string | null = null;
   for (const agent of activeAgents) {
@@ -75,6 +75,14 @@ export function orchestrateTradeDecision(
   }
   if (dirRes && dirRes.status === "VETO") opposingEvidence.push(dirRes.summary);
 
+  const sizeRes = ctx.results.get("AGENT_38");
+  const sizePayload = (sizeRes?.payload || {}) as Record<string, any>;
+  const costPayload = (costRes?.payload || {}) as Record<string, any>;
+  const maxRiskDefault = Math.round(((snapshot.accountState.initialCapitalInr || 30000) * (snapshot.accountState.riskPerTradePct || 1.5)) / 100);
+  const estMaxLoss = opts.maxExpectedLossInr ?? Number(sizePayload.maxRiskInr || maxRiskDefault);
+  const estNetReward = opts.expectedNetRewardInr ?? Math.round(estMaxLoss * 1.35);
+  const estGrossReward = opts.expectedGrossRewardInr ?? (estNetReward + Number(costPayload.estChargesInr || 70));
+
   const record: DecisionExplainabilityRecord = {
     eventId: snapshot.eventId,
     idempotencyKey: snapshot.idempotencyKey,
@@ -91,9 +99,9 @@ export function orchestrateTradeDecision(
     adversarialNotes: advRes?.reasons?.length ? advRes.reasons : [advRes?.summary ?? "OK"],
     costCheckPassed: costRes?.status !== "VETO",
     riskVetoReason: firstVeto,
-    expectedGrossRewardInr: 0,
-    expectedNetRewardInr: 0,
-    maxExpectedLossInr: 0,
+    expectedGrossRewardInr: estGrossReward,
+    expectedNetRewardInr: estNetReward,
+    maxExpectedLossInr: estMaxLoss,
     agentSummaries: Array.from(ctx.results.values()).map((r) => ({
       agentId: r.agentId,
       agentName: r.agentName,
