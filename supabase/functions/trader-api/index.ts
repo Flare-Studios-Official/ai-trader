@@ -44,6 +44,9 @@ import {
   selectRealOptionCandidate,
 } from "../_shared/paperBroker.ts";
 import { handleReplayRun } from "./replayHandler.ts";
+import { getPreviousCompletedIndianSessionYmd } from "../_shared/marketSessions.ts";
+import { getAgentTelemetrySnapshot } from "../_shared/agents/registry.ts";
+import { getRecentDecisionTraces } from "../_shared/agents/orchestrator.ts";
 
 function getSubPath(reqUrl: string): string {
   const url = new URL(reqUrl);
@@ -1516,6 +1519,37 @@ Deno.serve(async (req: Request) => {
         .limit(25);
       if (error) return jsonResponse({ error: error.message }, 500);
       return jsonResponse({ sessions: rows || [] });
+    }
+
+    if (path === "/agents/status" && req.method === "GET") {
+      const agents = getAgentTelemetrySnapshot();
+      return jsonResponse({
+        ok: true,
+        strategy_version: STRATEGY_VERSION,
+        total_agents: agents.length,
+        paper_only: true,
+        realtime_real_enabled: false,
+        agents,
+      });
+    }
+
+    if (path === "/agents/decision-trace" && req.method === "GET") {
+      return jsonResponse({
+        ok: true,
+        strategy_version: STRATEGY_VERSION,
+        traces: getRecentDecisionTraces(30),
+      });
+    }
+
+    if (path === "/replay/previous-session" && req.method === "POST") {
+      const body = await req.json().catch(() => ({}));
+      const prevYmd = getPreviousCompletedIndianSessionYmd();
+      return await handleReplayRun(
+        supabase,
+        { ...body, date: body?.date || prevYmd },
+        (sym) => resolveInstrumentSpec(supabase, sym),
+        prevYmd
+      );
     }
 
     if (path === "/replay/run" && req.method === "POST") {
