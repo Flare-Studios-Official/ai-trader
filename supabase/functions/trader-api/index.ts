@@ -16,6 +16,7 @@ import {
   fetchAngelHistoricalCandlesForDate,
   fetchAngelQuotes,
   fetchUpcomingExpiries,
+  getAngelTelemetry,
   isAngelConfigured,
 } from "../_shared/angelOne.ts";
 import { fetchBitcoinCandles, fetchBitcoinHistoricalCandlesForDate, fetchBitcoinQuote, fetchUsdInrRate } from "../_shared/cryptoFeed.ts";
@@ -376,7 +377,6 @@ Deno.serve(async (req: Request) => {
   }
 
   const url = new URL(req.url);
-  // path resolved prior to auth check
   const indianSession = getIndianMarketSession();
   const cryptoSession = getCryptoSession();
 
@@ -385,9 +385,34 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({
         ok: true,
         service: "ai-trader-cloud-api",
+        strategy_version: STRATEGY_VERSION,
         angelConfigured: isAngelConfigured(),
         indianSession,
         cryptoSession,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    if (path === "/system/health" && req.method === "GET") {
+      const agents = getAgentTelemetrySnapshot();
+      const activeCount = agents.filter((a) => a.status === "OK" || a.status === "VETO").length;
+      const degradedCount = agents.filter((a) => a.status === "WARN" || a.status === "ERROR").length;
+      return jsonResponse({
+        ok: true,
+        service: "ai-trader-cloud-api",
+        strategy_version: STRATEGY_VERSION,
+        paper_only: true,
+        realtime_real_enabled: false,
+        angelConfigured: isAngelConfigured(),
+        angelTelemetry: getAngelTelemetry(),
+        indianSession,
+        cryptoSession,
+        agentsSummary: {
+          total: agents.length,
+          active: activeCount,
+          degraded: degradedCount,
+          waiting: Math.max(0, agents.length - activeCount - degradedCount),
+        },
         timestamp: new Date().toISOString(),
       });
     }
@@ -426,7 +451,6 @@ Deno.serve(async (req: Request) => {
         watchSym ? [watchSym, selInst] : [selInst]
       );
 
-      // Instantly inject live price, recalculate unrealized P&L, and enforce 1-second real-time SL/TP exits
       const btcQuote = quotes.find((q: any) => q.symbol === "BITCOIN");
       const remainingOpen: any[] = [];
       let didCloseAny = false;
@@ -479,7 +503,6 @@ Deno.serve(async (req: Request) => {
 
       const activeOpenPositions = remainingOpen;
 
-      // High-frequency background execution when Auto Trade is active (allows ~5-6 scalps/min seamlessly)
       if (
         account.auto_trade_active &&
         account.trading_mode === "REALTIME_PAPER" &&
@@ -545,7 +568,6 @@ Deno.serve(async (req: Request) => {
       const invested = Number(account.invested_amount || 0);
       const initCap = Number(account.initial_capital || 100000);
 
-      // Single source of truth for Today's Realized P&L: sum closed positions since IST midnight (00:00:00+05:30)
       const istTodayStartIso = new Date(`${indianSession.istDateStr}T00:00:00+05:30`).toISOString();
       const { data: todayClosedRows } = await supabase
         .from("positions")
@@ -912,7 +934,7 @@ Deno.serve(async (req: Request) => {
         }
         if (!isCrypto && !indianSession.isOpen) {
           return jsonResponse({
-            error: `Indian markets are currently closed (${indianSession.message}). Auto Trade is locked for ${selected} outside 09:15–15:30 IST. Bitcoin remains available 24/7.`,
+            error: `Indian exchanges are currently closed (${indianSession.message}). Auto Trade is locked for ${selected} outside 09:15–15:30 IST. Bitcoin remains available 24/7.`,
             indianSession,
           }, 400);
         }
@@ -943,7 +965,6 @@ Deno.serve(async (req: Request) => {
 
         if (updErr) return jsonResponse({ error: updErr.message }, 500);
 
-        // Immediately trigger trading-engine so Auto Trade enters right away without waiting!
         let instantTriggerStatus = "SCAN_TRIGGERED";
         try {
           const engineUrl = `${Deno.env.get("SUPABASE_URL")}/functions/v1/trading-engine?fast=true`;
