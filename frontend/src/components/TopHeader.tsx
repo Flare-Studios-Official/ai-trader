@@ -26,6 +26,8 @@ interface TopHeaderProps {
   onGoAccount: () => void;
 }
 
+declare const __APP_COMMIT__: string | undefined;
+
 const CORE_TICKER_ORDER = ['NIFTY', 'SENSEX', 'BANKNIFTY', 'BANKEX', 'MIDCPNIFTY', 'FINNIFTY', 'BITCOIN'];
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
@@ -66,7 +68,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <div className="hidden md:flex flex-col">
             <span className="text-sm font-bold text-slate-900 leading-none">AI Trader</span>
             <span className="text-[10px] font-semibold text-emerald-700 mt-0.5 flex items-center gap-0.5">
-              <ShieldCheck className="w-3 h-3" /> Paper Only
+              <ShieldCheck className="w-3 h-3" /> Paper Only · {typeof __APP_COMMIT__ !== 'undefined' ? __APP_COMMIT__ : 'local'}
             </span>
           </div>
         </div>

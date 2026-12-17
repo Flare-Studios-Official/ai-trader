@@ -38,6 +38,7 @@ jobs:
         working-directory: frontend
         env:
           VITE_API_BASE_URL: https://opmkursqgkqvqvlwtzin.supabase.co/functions/v1/trader-api
+          GITHUB_SHA: ${{ github.sha }}
         run: npm run build
 
       - name: Prepare SPA fallback and .nojekyll
