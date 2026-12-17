@@ -1,7 +1,7 @@
-// V11 Chief Intelligence Orchestrator (AGENT_54).
-// Coordinates all 54 specialist agents on an immutable MarketSnapshot with idempotency, veto enforcement, and explainability.
+// V10 Chief Intelligence Orchestrator (AGENT_54).
+// Coordinates Groups A–E on an immutable MarketSnapshot with idempotency, veto enforcement, and explainability.
 import type { SmartScalpSignal } from "../quantEngine.ts";
-import { AGENT_REGISTRY, recordAgentTelemetry } from "./registry.ts";
+import { AGENT_REGISTRY, getAgentTelemetrySnapshot, recordAgentTelemetry } from "./registry.ts";
 import type {
   AgentContext,
   AgentResult,
@@ -19,6 +19,30 @@ export function getRecentDecisionTraces(limit = 30): DecisionExplainabilityRecor
 export function clearOrchestratorCaches(): void {
   RECENT_TRACES.length = 0;
   IDEMPOTENCY_CACHE.clear();
+}
+
+export function getAgentAuditSummary() {
+  const telemetry = getAgentTelemetrySnapshot();
+  const byId = new Map(telemetry.map((t) => [t.agentId, t]));
+  return AGENT_REGISTRY.map((a) => {
+    const t = byId.get(a.id);
+    const runs = t?.runs ?? 0;
+    const vetoes = t?.vetoes ?? 0;
+    const errors = t?.errors ?? 0;
+    return {
+      id: a.id,
+      name: a.name,
+      group: a.group,
+      mode: a.mode,
+      runs,
+      vetoes,
+      errors,
+      vetoRatePct: runs > 0 ? Math.round((vetoes / runs) * 1000) / 10 : 0,
+      lastStatus: t?.lastStatus ?? "NEVER_RUN",
+      lastSummary: t?.lastSummary ?? "",
+      lastDurationMs: t?.lastDurationMs ?? 0,
+    };
+  });
 }
 
 export function orchestrateTradeDecision(
@@ -44,7 +68,22 @@ export function orchestrateTradeDecision(
 
   let firstVeto: string | null = null;
   for (const agent of activeAgents) {
-    const res = agent.run(snapshot, ctx);
+    let res: AgentResult;
+    try {
+      res = agent.run(snapshot, ctx);
+    } catch (err) {
+      res = {
+        agentId: agent.id,
+        agentName: agent.name,
+        group: agent.group,
+        status: "ERROR",
+        dataQuality: "FAILED",
+        durationMs: 0,
+        summary: `Agent exception: ${err instanceof Error ? err.message : String(err)}`,
+        reasons: ["Unhandled agent exception caught by V12 orchestrator"],
+        payload: {},
+      };
+    }
     ctx.results.set(agent.id, res);
     recordAgentTelemetry(agent, res);
     if ((res.status === "VETO" || res.status === "ERROR") && !firstVeto) {
