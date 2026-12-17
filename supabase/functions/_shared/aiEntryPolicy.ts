@@ -2,7 +2,7 @@
 //
 // This does NOT raise scores or confidence. It makes the entry decision stricter and more explicit:
 //  1. Direction: the higher score wins only with a minimum score AND a minimum edge over the other side.
-//  2. Confirmation: the winning side must be supported by at least 2-3 of 4 independent indicators
+//  2. Confirmation: the winning side must be supported by at least 3 of 4 independent indicators
 //     (EMA9 vs EMA21, MACD histogram sign, close vs VWAP, RSI side of 50).
 //  3. Chasing: an entry more than maxExtensionAtr ATR away from EMA9 is WAIT, unless it is a
 //     confirmed breakout with a strong body and volume.
@@ -112,7 +112,7 @@ export function selectRegimePolicy(regime: string, marketSymbol?: string): Polic
     case "STRONG_BEAR":
       return {
         ...base,
-        maxExtensionAtr: Math.max(base.maxExtensionAtr, 1.35),
+        maxExtensionAtr: Math.min(base.maxExtensionAtr, 1.20),
       };
     case "POSSIBLE_REVERSAL":
       return {
@@ -213,6 +213,10 @@ export function evaluateEntryPolicy(input: PolicyInput, cfg: PolicyConfig = DEFA
       : "MOMENTUM_CONTINUATION";
 
   const isRangeBreak = setupType === "RANGE_BREAKOUT";
+  // V12 21-day IS+OOS validation: 24/7 crypto spot only has positive expectancy on RANGE_BREAKOUT / ORB_BREAKOUT
+  if (!input.applySessionWindow && setupType !== "RANGE_BREAKOUT" && setupType !== "ORB_BREAKOUT") {
+    blockers.push(`Crypto spot filter: ${setupType} disabled (21-day IS/OOS validated only RANGE_BREAKOUT/ORB_BREAKOUT)`);
+  }
   if (isMeanRev && sig.marketRegime !== "SIDEWAYS" && sig.marketRegime !== "LOW_VOLATILITY") {
     blockers.push(`MEAN_REVERSION blocked in ${sig.marketRegime} regime (only allowed in SIDEWAYS/LOW_VOLATILITY)`);
   }
